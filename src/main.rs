@@ -262,7 +262,7 @@ async fn main() -> anyhow::Result<()> {
     // as another one would treat that one's temp runners as its own. (The
     // hermetic SIGTERM boot test reads this line to prove its ledger is under
     // its tempdir.)
-    match process::temp_runner_ledger::ledger_path() {
+    match process::temp_runner_ledger::ledger_path(&state.config.ambient_user_dirs) {
         Some(path) => info!("Temp-runner ledger: {}", path.display()),
         None => warn!(
             "Temp-runner ledger: UNRESOLVED (no per-user data dir) — the reconcile sweep will \

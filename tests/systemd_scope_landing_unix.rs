@@ -5,11 +5,11 @@
 //! failure shape — landed elsewhere, still pending at the bound, exited before
 //! landing — is driven end to end, including the kill.
 //!
-//! In its own test binary on purpose: these tests fork. In the library's unit
-//! test binary a fork can inherit another test's write descriptor on a stub
-//! runner copy and make that test's exec fail with ETXTBSY (the
-//! `past_text_file_busy` class in `process::manager::tests`); a separate binary
-//! is a separate process and cannot.
+//! In its own test binary: these tests fork. A fork once inherited another
+//! unit test's write descriptor on a stub runner copy and failed that test's
+//! exec with ETXTBSY; since `process::executable_copy` writes every copy the
+//! supervisor execs through a child `cp`, no fork holds a writer on one, and
+//! the separate binary is kept only as isolation.
 //!
 //! Spawns only its own `sleep`/`false` dummies and touches no port or unit.
 #![cfg(target_os = "linux")]

@@ -1398,7 +1398,7 @@ mod tests {
             temp_runner_display: None,
             ambient_target_dir: crate::config::AmbientTargetDir::Ignore,
             ambient_coord: crate::config::AmbientCoord::Ignore,
-            ambient_boot_id: crate::config::AmbientBootId::Ignore,
+            ambient_user_dirs: crate::config::AmbientUserDirs::Ignore,
         };
         let state: SharedState = std::sync::Arc::new(crate::state::SupervisorState::new(config));
         let primary = state

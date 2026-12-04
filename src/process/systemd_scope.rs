@@ -487,12 +487,12 @@ pub enum LandingOutcome {
 async fn kill_spawned(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        // SAFETY: scalar arguments only. `pid` is our own un-reaped child and
-        // the leader of its own group (`process_group(0)` at the spawn site),
-        // so `-pid` names that group and nothing else; ESRCH is harmless.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
+        // `pid` is our own un-reaped child and the leader of its own group
+        // (`process_group(0)` at the spawn site), so its pgid names that group
+        // and nothing else; a group already gone is harmless. Through the
+        // guarded primitive, so a unit test never signals a group it did not
+        // spawn (`process::test_kill_guard`).
+        crate::process::unix_kill::kill_group(pid, libc::SIGKILL);
     }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

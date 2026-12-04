@@ -69,6 +69,12 @@ Every non-primary spawn carries `QONTINUI_INSTANCE_ROOT=<config_dir>/com.qontinu
 `manager::apply_non_primary_instance_env` (plan
 `2026-10-04-a-subject-runner-must-be-fully-isolated-from-the-harness-runner`,
 Phase 4; the runner-side contract is qontinui-runner `src-tauri/src/instance_env.rs`).
+`<config_dir>`, and every other per-user location a runner's start and teardown use
+(the app-data trees it reaps, the harness `~/.qontinui` it provisions from, the
+temp-runner ledger) and the boot id, resolve through `config::AmbientUserDirs`: the
+platform's in production, none in a unit-test build, and a tempdir's under
+`config::config_over_an_empty_runner_tree`, so a test's spawn writes and reads nothing
+of the operator's.
 `process::instance_root::InstanceRoot` is the one layout:
 
 | Var | Value |
@@ -1770,13 +1776,15 @@ holds both by scanning every `.rs` file under `src/` and `tests/`:
   `from_args` (the scan fails on one that does); one that needs a config builds
   a `SupervisorConfig` literal that sets `ambient_target_dir: AmbientTargetDir::Ignore`.
 
-**A unit-test build touches no real `boot.id` either.** `SupervisorConfig.ambient_boot_id`
-is `AmbientBootId::Read` in production and `Ignore` when `from_args` runs under
-`cfg(test)`: `SupervisorState::new` then mints a fresh id and neither reads nor creates
-`qontinui-supervisor/boot.id`. `At(<path>)` is how a test proves the state reads the
-config. An integration test names `Ignore` in its struct literal, and
-`config::tests::no_test_config_reads_the_ambient_boot_id` fails on an `ambient_boot_id`
-field set to `Read` outside `from_args`.
+**A unit-test build touches no real `boot.id` either.** The boot id resolves
+through `SupervisorConfig.ambient_user_dirs` (`config::AmbientUserDirs`, above):
+`Read` in production, and `Ignore` when `from_args` runs under `cfg(test)`, where
+`SupervisorState::new` mints a fresh id and neither reads nor creates
+`qontinui-supervisor/boot.id`. `At(<tempdir>)` is how a test proves the state reads
+the config (`state::tests::a_state_takes_its_boot_id_from_the_configured_user_dirs`).
+An integration test names `Ignore` or `At` in its struct literal, and
+`config::tests::no_user_dir_resolver_outside_ambient_user_dirs` fails a `Read` named
+outside `from_args`.
 
 **A unit-test build reaches no ambient coord either.** `SupervisorConfig.ambient_coord`
 decides where every supervisor path that reaches coord goes: the dev-action

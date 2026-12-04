@@ -1700,21 +1700,27 @@ pub fn read_debug_endpoints_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Default platform-appropriate path for the persisted `boot.id` file.
+/// Default platform-appropriate path for the persisted `boot.id` file, under
+/// `dirs`' data-local dir ([`crate::config::AmbientUserDirs`]):
 ///
 /// - Windows: `%LOCALAPPDATA%\qontinui-supervisor\boot.id`
 /// - Linux:   `~/.local/share/qontinui-supervisor/boot.id`
 /// - macOS:   `~/Library/Application Support/qontinui-supervisor/boot.id`
 ///
-/// Falls back to `./qontinui-supervisor/boot.id` if `dirs::data_local_dir()`
-/// can't determine a home/data dir (extremely rare — e.g. a stripped-down
-/// container with no `HOME` set). The fallback keeps the supervisor running
-/// rather than panicking; persistence may simply not survive a CWD change.
-fn default_boot_id_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("qontinui-supervisor")
-        .join("boot.id")
+/// Under `Read`, falls back to `./qontinui-supervisor/boot.id` if
+/// `dirs::data_local_dir()` can't determine a home/data dir (extremely rare —
+/// e.g. a stripped-down container with no `HOME` set). The fallback keeps the
+/// supervisor running rather than panicking; persistence may simply not
+/// survive a CWD change. `None` under `Ignore`: a unit-test build persists no
+/// boot id, so it neither reads nor writes the operator's.
+fn default_boot_id_path(dirs: &crate::config::AmbientUserDirs) -> Option<PathBuf> {
+    let base = match dirs {
+        crate::config::AmbientUserDirs::Read => {
+            Some(dirs.data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+        }
+        _ => dirs.data_local_dir(),
+    };
+    base.map(|b| b.join("qontinui-supervisor").join("boot.id"))
 }
 
 /// Load a previously-persisted `boot_id` from `path`, or generate a fresh
@@ -1723,7 +1729,7 @@ fn default_boot_id_path() -> PathBuf {
 /// will simply generate a new one. The returned string is always a
 /// well-formed UUID.
 ///
-/// [`resolve_boot_id`] calls this with [`default_boot_id_path`] in production.
+/// [`load_or_create_boot_id`] calls this with [`default_boot_id_path`] in production.
 pub fn load_or_create_boot_id_at(path: &std::path::Path) -> String {
     if let Ok(contents) = std::fs::read_to_string(path) {
         let trimmed = contents.trim();
@@ -1756,18 +1762,15 @@ pub fn load_or_create_boot_id_at(path: &std::path::Path) -> String {
     fresh
 }
 
-/// The `boot_id` a state starts with: the persisted one, at `default_path` or the
-/// config's own file, generated and persisted if absent, or under
-/// [`crate::config::AmbientBootId::Ignore`] a fresh one that touches no file. See
+/// Resolve the persistent `boot_id` for this supervisor installation.
+/// Reads the persisted UUID from the default path under `dirs` if present,
+/// otherwise generates and persists a fresh one. With no per-user dirs
+/// (`Ignore`, a unit-test build) the id is fresh and persisted nowhere. See
 /// [`SupervisorState::boot_id`] for semantics.
-fn resolve_boot_id(
-    access: &crate::config::AmbientBootId,
-    default_path: &std::path::Path,
-) -> String {
-    match access {
-        crate::config::AmbientBootId::Read => load_or_create_boot_id_at(default_path),
-        crate::config::AmbientBootId::At(path) => load_or_create_boot_id_at(path),
-        crate::config::AmbientBootId::Ignore => uuid::Uuid::new_v4().to_string(),
+pub fn load_or_create_boot_id(dirs: &crate::config::AmbientUserDirs) -> String {
+    match default_boot_id_path(dirs) {
+        Some(path) => load_or_create_boot_id_at(&path),
+        None => uuid::Uuid::new_v4().to_string(),
     }
 }
 
@@ -1996,7 +1999,7 @@ impl SupervisorState {
         }
 
         let build_pool = BuildPool::new(&config);
-        let boot_id = resolve_boot_id(&config.ambient_boot_id, &default_boot_id_path());
+        let boot_id = load_or_create_boot_id(&config.ambient_user_dirs);
 
         // Create the kill-on-exit JobObject. On Windows this enforces that
         // every supervisor-spawned *temp* runner dies when the supervisor
@@ -2568,7 +2571,7 @@ mod tests {
             temp_runner_display: None,
             ambient_target_dir: crate::config::AmbientTargetDir::Ignore,
             ambient_coord: crate::config::AmbientCoord::Ignore,
-            ambient_boot_id: crate::config::AmbientBootId::Ignore,
+            ambient_user_dirs: crate::config::AmbientUserDirs::Ignore,
         }
     }
 
@@ -3148,44 +3151,46 @@ mod tests {
 
     // --- boot_id persistence tests ---
 
-    /// `Ignore` neither creates the file nor reads one that is there, and `Read`
-    /// over the same path returns what the file holds.
+    /// The boot id follows the per-user-dirs switch: a unit-test build's
+    /// (`Ignore`) is minted in memory and persisted nowhere, and a tempdir's
+    /// (`At`) persists under it, so no test reads or writes the operator's.
     #[test]
-    fn ignoring_the_ambient_boot_id_touches_no_file() {
-        use crate::config::AmbientBootId;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("boot.id");
-
-        let first = resolve_boot_id(&AmbientBootId::Ignore, &path);
-        assert!(uuid::Uuid::parse_str(&first).is_ok(), "{first}");
-        assert!(!path.exists(), "Ignore created the file");
+    fn the_boot_id_follows_the_user_dirs_switch() {
+        let ignore = crate::config::AmbientUserDirs::Ignore;
+        assert_eq!(default_boot_id_path(&ignore), None);
+        let (a, b) = (
+            load_or_create_boot_id(&ignore),
+            load_or_create_boot_id(&ignore),
+        );
         assert!(
-            !dir.path().join("nested").exists(),
-            "Ignore created its dir"
+            uuid::Uuid::parse_str(&a).is_ok() && a != b,
+            "a fresh id each time, persisted nowhere: {a} {b}"
         );
-        assert_ne!(first, resolve_boot_id(&AmbientBootId::Ignore, &path));
 
-        let persisted = resolve_boot_id(&AmbientBootId::Read, &path);
-        assert!(path.exists(), "Read must persist the id");
-        assert_ne!(resolve_boot_id(&AmbientBootId::Ignore, &path), persisted);
-        assert_eq!(resolve_boot_id(&AmbientBootId::Read, &path), persisted);
-        let elsewhere = dir.path().join("elsewhere").join("boot.id");
-        assert_ne!(
-            resolve_boot_id(&AmbientBootId::At(elsewhere), &path),
-            persisted
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let at = crate::config::AmbientUserDirs::At(tmp.path().to_path_buf());
+        let path = default_boot_id_path(&at).expect("At has a data-local dir");
+        assert!(path.starts_with(tmp.path()), "{path:?}");
+        let first = load_or_create_boot_id(&at);
+        assert_eq!(
+            load_or_create_boot_id(&at),
+            first,
+            "persisted under the tempdir"
         );
+        assert!(path.is_file(), "{path:?}");
     }
 
     /// `SupervisorState::new` follows the config, both ways: two states over one
-    /// file carry its id, and two states ignoring it would carry one id if they read
-    /// any file.
+    /// per-user tree carry its persisted id, and two states with no per-user dirs
+    /// would carry one id if they read any file.
     #[tokio::test]
-    async fn a_state_takes_its_boot_id_from_the_configured_file() {
+    async fn a_state_takes_its_boot_id_from_the_configured_user_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("boot.id");
+        let dirs = crate::config::AmbientUserDirs::At(dir.path().to_path_buf());
+        let path = default_boot_id_path(&dirs).expect("At has a data-local dir");
         let config = || {
             let mut config = make_test_config();
-            config.ambient_boot_id = crate::config::AmbientBootId::At(path.clone());
+            config.ambient_user_dirs = dirs.clone();
             config
         };
         let (first, second) = (

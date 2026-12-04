@@ -82,7 +82,9 @@ pub mod test_clock;
 /// Test-only: serializes the tests that switch the build guards' env floors off.
 #[cfg(test)]
 mod test_env;
-/// Test-only: a loopback port that refuses connects and stays reserved.
+/// Test-only: the one place test code binds port 0, and a loopback-port
+/// fixture per kind of consumer (a held listener, a refused port, a port
+/// nothing holds and no kernel hands out).
 #[cfg(test)]
 mod test_ports;
 // Phase 4.1 (`plans/2026-05-21-coordination-improvements.md`): per-machine

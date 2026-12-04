@@ -5,8 +5,10 @@
 //! ignores SIGTERM gets the SIGKILL that follows the grace inside the bound;
 //! and a victim whose leader is gone still has its group signalled.
 //!
-//! In its own test binary on purpose: these tests fork, and in the library's
-//! unit-test binary a fork can make a sibling test's exec fail with ETXTBSY.
+//! In its own test binary: these tests fork. A fork once made a sibling unit
+//! test's exec fail with ETXTBSY; since `process::executable_copy` writes every
+//! copy the supervisor execs through a child `cp`, no fork holds a writer on
+//! one, and the separate binary is kept only as isolation.
 //! Spawns only its own `sleep`/`sh` dummies and touches no port or unit.
 //! Linux only: it reads `/proc/<pid>/{comm,stat}` to observe the dummies.
 #![cfg(target_os = "linux")]

@@ -142,7 +142,8 @@ fn sigterm_is_a_graceful_shutdown_and_names_its_signal() {
     let mut guard = KillOnDrop(Some(cmd.spawn().expect("spawn the supervisor binary")));
     let pid = guard.0.as_ref().expect("child").id();
 
-    // Boot: /health must answer 200.
+    // Boot: /health must answer 200, and the child must say it bound the port.
+    let listening = format!("http://127.0.0.1:{port}");
     let boot_started = Instant::now();
     let mut booted = false;
     while boot_started.elapsed() < BOOT_BOUND {
@@ -153,7 +154,11 @@ fn sigterm_is_a_graceful_shutdown_and_names_its_signal() {
                 read_lossy(&out_path)
             );
         }
-        if health_status(port) == Some(200) {
+        // The child's own line for this port, so a process that took the port
+        // in the gap after `free_port` released it is never read as the boot.
+        if health_status(port) == Some(200)
+            && read_lossy(&out_path).contains(&format!("Supervisor listening on {listening}"))
+        {
             booted = true;
             break;
         }

@@ -1080,6 +1080,7 @@ impl EnvForwarder for PanicLogEnv {
             cmd.env("QONTINUI_RUNNER_ID", runner_id);
 
             let new_dir = panic_log_dir_for(
+                &state.config.ambient_user_dirs,
                 runner.config.kind().is_primary(),
                 runner_id,
                 state.config.log_dir.as_deref(),
@@ -1122,12 +1123,13 @@ impl PanicLogDir {
 
 /// Pure core of [`PanicLogEnv`]: see its resolution rules.
 pub(crate) fn panic_log_dir_for(
+    dirs: &crate::config::AmbientUserDirs,
     is_primary: bool,
     runner_id: &str,
     supervisor_log_dir: Option<&std::path::Path>,
 ) -> PanicLogDir {
     if !is_primary {
-        return match crate::process::instance_root::InstanceRoot::for_runner(runner_id) {
+        return match crate::process::instance_root::InstanceRoot::for_runner(dirs, runner_id) {
             Some(root) => PanicLogDir::InstanceRoot(root.logs_dir()),
             // Unreachable in a real spawn — the env block refuses an
             // unresolvable root before forwarders run.
@@ -1838,23 +1840,33 @@ mod tests {
 
     #[test]
     fn panic_log_dir_follows_the_instance_root_for_non_primary_runners() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dirs = crate::config::AmbientUserDirs::At(tmp.path().to_path_buf());
         let log_dir = Path::new("/var/log/sup");
         assert_eq!(
-            panic_log_dir_for(true, "primary", Some(log_dir)),
+            panic_log_dir_for(&dirs, true, "primary", Some(log_dir)),
             PanicLogDir::Export(log_dir.join("runner-primary"))
         );
         assert_eq!(
-            panic_log_dir_for(true, "primary", None),
+            panic_log_dir_for(&dirs, true, "primary", None),
             PanicLogDir::RunnerDefault
         );
-        let Some(root) = crate::process::instance_config_dir("test-panic-1") else {
-            eprintln!("SKIPPED non-primary arm: dirs::config_dir() did not resolve");
-            return;
-        };
+        let root = crate::process::instance_config_dir(&dirs, "test-panic-1")
+            .expect("At resolves an instance root");
         // Even with --log-dir: a dir outside the root would be refused.
         assert_eq!(
-            panic_log_dir_for(false, "test-panic-1", Some(log_dir)),
+            panic_log_dir_for(&dirs, false, "test-panic-1", Some(log_dir)),
             PanicLogDir::InstanceRoot(root.join("logs"))
+        );
+        // No per-user dirs: no root, and the runner keeps its own default.
+        assert_eq!(
+            panic_log_dir_for(
+                &crate::config::AmbientUserDirs::Ignore,
+                false,
+                "test-panic-1",
+                Some(log_dir)
+            ),
+            PanicLogDir::RunnerDefault
         );
     }
 
