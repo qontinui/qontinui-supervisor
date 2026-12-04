@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "qontinui-runner-client"
-version = "0.3.1"
+version = "0.4.2"
 dependencies = [
  "qontinui-types",
  "reqwest",
@@ -2766,15 +2766,15 @@ dependencies = [
 
 [[package]]
 name = "qontinui-types"
-version = "5.0.1"
+version = "6.2.0"
 dependencies = [
  "base64",
  "chrono",
  "hex",
  "html-escape",
+ "ryu-js",
  "schemars",
  "serde",
- "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
  "sysinfo",
@@ -3387,17 +3387,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.4",
-]
-
-[[package]]
-name = "serde_jcs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cacecf649bc1a7c5f0e299cc813977c6a78116abda2b93b1ee01735b71ead9a8"
-dependencies = [
- "ryu-js",
- "serde",
- "serde_json",
 ]
 
 [[package]]
