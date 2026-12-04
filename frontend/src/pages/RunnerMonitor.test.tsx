@@ -123,12 +123,11 @@ describe('RunnerMonitor task-runs envelope', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
 
-    await waitFor(() => {
-      expect(screen.getByText('0 active')).toBeInTheDocument();
-    });
-
+    // '0 active' is already true on first render, so wait on the error itself:
+    // the rejection settles asynchronously after the click.
     // The malformed response surfaced as a visible error, not a silent empty list.
-    expect(screen.getByText(/Cannot read propert(y|ies) of null/)).toBeInTheDocument();
+    expect(await screen.findByText(/Cannot read propert(y|ies) of null/)).toBeInTheDocument();
+    expect(screen.getByText('0 active')).toBeInTheDocument();
     expect(screen.queryByText('task-1')).not.toBeInTheDocument();
   });
 });
