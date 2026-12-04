@@ -420,6 +420,7 @@ jobs:
           path: .runner-roster
           sparse-checkout: |
             src-tauri/src/fleet.rs
+            src-tauri/src/coord_mcp.rs
             src-tauri/src/instance_env.rs
           sparse-checkout-cone-mode: false
           fetch-depth: 1
@@ -694,6 +695,7 @@ jobs:
           exit "${SUBRC}"
         env:
           QONTINUI_RUNNER_FLEET_RS: ${{ github.workspace }}/.runner-roster/src-tauri/src/fleet.rs
+          QONTINUI_RUNNER_COORD_MCP_RS: ${{ github.workspace }}/.runner-roster/src-tauri/src/coord_mcp.rs
           QONTINUI_RUNNER_INSTANCE_ENV_RS: ${{ github.workspace }}/.runner-roster/src-tauri/src/instance_env.rs
 
       # `cargo test` swallows stdout for tests that pass, so the two cross-repo
@@ -783,6 +785,7 @@ jobs:
           exit "${SUBRC}"
         env:
           QONTINUI_RUNNER_FLEET_RS: ${{ github.workspace }}/.runner-roster/src-tauri/src/fleet.rs
+          QONTINUI_RUNNER_COORD_MCP_RS: ${{ github.workspace }}/.runner-roster/src-tauri/src/coord_mcp.rs
           QONTINUI_RUNNER_INSTANCE_ENV_RS: ${{ github.workspace }}/.runner-roster/src-tauri/src/instance_env.rs
 
       # Same reason, for the orphan-kill suite — and here the silence is not

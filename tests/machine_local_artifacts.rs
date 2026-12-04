@@ -249,6 +249,42 @@ struct RosterSource {
     /// Human-readable provenance, printed in every verdict.
     label: String,
     source: String,
+    /// The runner's `coord_mcp.rs` from the SAME origin, when it could be read.
+    ///
+    /// `MANAGED_REPO_EXCLUDES` names three of its entries by path
+    /// (`crate::coord_mcp::MCP_JSON_FILE`, `COORD_MCP_STATUS_FILE`,
+    /// `COORD_MCP_STATUS_TMP_GLOB`; runner `a32edd4e4`, 2026-11-27) rather than
+    /// as literals, so the roster cannot be read from `fleet.rs` alone. `None`
+    /// means any entry spelled as a `coord_mcp` path is unresolvable, which the
+    /// parser reports as UNKNOWN — never as a shorter roster.
+    consts: Option<String>,
+}
+
+/// Read the runner's `coord_mcp.rs` beside `fleet.rs`, from the same kind of
+/// source: `$QONTINUI_RUNNER_COORD_MCP_RS` (the CI arm), else the sibling
+/// checkout's `origin/main`. Never a working tree.
+fn runner_coord_mcp_source(sibling: Option<&std::path::Path>) -> Option<String> {
+    if let Some(path) = std::env::var_os("QONTINUI_RUNNER_COORD_MCP_RS") {
+        let path = PathBuf::from(path);
+        return Some(std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "QONTINUI_RUNNER_COORD_MCP_RS points at {} which could not be \
+                 read: {e}. It is set explicitly, so an unreadable file is a \
+                 broken configuration, not an absent source.",
+                path.display()
+            )
+        }));
+    }
+    let runner = sibling?;
+    let show = Command::new("git")
+        .arg("-C")
+        .arg(runner)
+        .args(["show", "origin/main:src-tauri/src/coord_mcp.rs"])
+        .output()
+        .ok()?;
+    show.status
+        .success()
+        .then(|| String::from_utf8_lossy(&show.stdout).into_owned())
 }
 
 /// Resolve the runner's `fleet.rs` **as it stands on `origin/main`**.
@@ -280,6 +316,7 @@ fn runner_roster_source() -> Option<RosterSource> {
         return Some(RosterSource {
             label: format!("$QONTINUI_RUNNER_FLEET_RS ({})", path.display()),
             source,
+            consts: runner_coord_mcp_source(None),
         });
     }
 
@@ -317,35 +354,102 @@ fn runner_roster_source() -> Option<RosterSource> {
     Some(RosterSource {
         label: format!("{}@origin/main ({sha})", runner.display()),
         source: String::from_utf8_lossy(&show.stdout).into_owned(),
+        consts: runner_coord_mcp_source(Some(&runner)),
     })
 }
 
-/// Extract the string literals of `MANAGED_REPO_EXCLUDES` from runner source.
+/// Find `const NAME: &str = "value";` in `source` and return `value`.
 ///
-/// Returns `None` when the declaration cannot be located or yields no entries —
-/// both are "could not read the roster", which the caller reports as UNKNOWN
-/// rather than as a mismatch. An empty parse must never masquerade as a real
-/// roster: it would fail loudly against a correct list here, and (worse) pass
-/// vacuously if this list were ever emptied too.
+/// Only a plain string-literal initializer is accepted; anything else (a
+/// `concat!`, another const) is `None`, which the caller reports as UNKNOWN.
+fn lookup_str_const(source: &str, name: &str) -> Option<String> {
+    let needle = format!("const {name}: &str");
+    let mut from = 0;
+    while let Some(i) = source[from..].find(&needle) {
+        let at = from + i;
+        from = at + needle.len();
+        let boundary = source[..at]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+        let after = &source[at + needle.len()..];
+        if !boundary || !after.trim_start().starts_with('=') {
+            continue;
+        }
+        let rhs = after.trim_start()[1..].trim_start();
+        let lit = rhs.strip_prefix('"')?;
+        let end = lit.find('"')?;
+        let tail = lit[end + 1..].trim_start();
+        return tail.starts_with(';').then(|| lit[..end].to_string());
+    }
+    None
+}
+
+/// Extract the entries of `MANAGED_REPO_EXCLUDES` from runner source.
+///
+/// An entry is either a string literal or a path to a `&str` const
+/// (`crate::coord_mcp::MCP_JSON_FILE`). A path is resolved by its last segment
+/// in `fleet.rs` itself first, then in each of `consts` (the runner's
+/// `coord_mcp.rs`). Since runner `a32edd4e4` three entries are paths, and a
+/// literals-only parser read a three-entry roster against this file's six —
+/// the red main this resolution fixes.
+///
+/// Returns `None` when the declaration cannot be located, yields no entries,
+/// or holds an entry that cannot be resolved — all three are "could not read
+/// the roster", which the caller reports as UNKNOWN rather than as a mismatch.
+/// An empty or partial parse must never masquerade as a real roster: it would
+/// fail loudly against a correct list here, and (worse) pass vacuously if this
+/// list were ever emptied too.
 ///
 /// The scan deliberately starts after the `=`. The declaration is
 /// `const MANAGED_REPO_EXCLUDES: &[&str] = &[…]`, so the first `[` following the
 /// name belongs to the *type* `&[&str]`, not to the array — anchoring on it
 /// parses `&str` and yields nothing.
-fn parse_runner_roster(source: &str) -> Option<Vec<String>> {
+fn parse_runner_roster(source: &str, consts: &[&str]) -> Option<Vec<String>> {
     let start = source.find("const MANAGED_REPO_EXCLUDES")?;
     let eq = source[start..].find('=')? + start;
     let open = source[eq..].find('[')? + eq;
     let close = source[open..].find(']')? + open;
-    let body = &source[open + 1..close];
+
+    // Drop `//` comments line by line (no entry contains `//`), then split on
+    // commas outside string literals.
+    let body: String = source[open + 1..close]
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    for c in body.chars() {
+        match c {
+            '"' => {
+                in_str = !in_str;
+                cur.push(c);
+            }
+            ',' if !in_str => items.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    items.push(cur);
 
     let mut entries = Vec::new();
-    let mut rest = body;
-    while let Some(a) = rest.find('"') {
-        let after = &rest[a + 1..];
-        let b = after.find('"')?;
-        entries.push(after[..b].to_string());
-        rest = &after[b + 1..];
+    for item in items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+        if let Some(lit) = item.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            entries.push(lit.to_string());
+            continue;
+        }
+        if !item
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        {
+            return None;
+        }
+        let name = item.rsplit("::").next()?;
+        let value = std::iter::once(source)
+            .chain(consts.iter().copied())
+            .find_map(|src| lookup_str_const(src, name))?;
+        entries.push(value);
     }
     (!entries.is_empty()).then_some(entries)
 }
@@ -397,12 +501,14 @@ fn roster_matches_the_runner_definition() {
         return;
     };
 
-    let Some(runner_roster) = parse_runner_roster(&runner.source) else {
+    let consts: Vec<&str> = runner.consts.as_deref().into_iter().collect();
+    let Some(runner_roster) = parse_runner_roster(&runner.source, &consts) else {
         assert!(
             !is_ci(),
             "roster_matches_the_runner_definition: MANAGED_REPO_EXCLUDES could \
-             not be parsed out of {} — it was probably reshaped. In CI that is \
-             a failure: the source was supplied and the parser could not read \
+             not be parsed out of {} — it was reshaped, or an entry names a \
+             const not found in fleet.rs or coord_mcp.rs \
+             ($QONTINUI_RUNNER_COORD_MCP_RS). In CI that is a failure: the source was supplied and the parser could not read \
              it, so the control stopped running rather than passing.",
             runner.label
         );
@@ -462,7 +568,7 @@ const MANAGED_REPO_EXCLUDES: &[&str] = &[
 ];
 "#;
     assert_eq!(
-        parse_runner_roster(real),
+        parse_runner_roster(real, &[]),
         Some(vec![
             ".mcp.json".to_string(),
             "agent-worktrees/".to_string(),
@@ -477,11 +583,60 @@ const MANAGED_REPO_EXCLUDES: &[&str] = &[
     // A reshaped or absent declaration is UNKNOWN, never an empty roster —
     // an empty parse compared against a correct list is a false mismatch, and
     // compared against an empty list is a vacuous pass.
-    assert_eq!(parse_runner_roster("no such constant here"), None);
+    assert_eq!(parse_runner_roster("no such constant here", &[]), None);
     assert_eq!(
-        parse_runner_roster("const MANAGED_REPO_EXCLUDES: &[&str] = &[];"),
+        parse_runner_roster("const MANAGED_REPO_EXCLUDES: &[&str] = &[];", &[]),
         None,
         "an empty array must read as unparseable, not as a roster of zero"
+    );
+}
+
+/// The declaration's CURRENT shape (runner `a32edd4e4`): three entries are
+/// paths to `coord_mcp` consts. They resolve through the supplied
+/// `coord_mcp.rs`; without it, or with a const missing from it, the roster is
+/// UNKNOWN — never a shorter list.
+#[test]
+fn the_runner_roster_parser_resolves_coord_mcp_const_paths() {
+    let fleet = r#"
+const MANAGED_REPO_EXCLUDES: &[&str] = &[
+    crate::coord_mcp::MCP_JSON_FILE,
+    "agent-worktrees/",
+    ".agent-worktrees/",
+    crate::coord_mcp::COORD_MCP_STATUS_FILE,
+    // The breadcrumb's atomic-replace temp file (`coord_mcp::replace_breadcrumb`),
+    // which a crash between its write and its rename would leave behind.
+    crate::coord_mcp::COORD_MCP_STATUS_TMP_GLOB,
+    ".claude/worktrees/",
+];
+"#;
+    let coord_mcp = r#"
+pub(crate) const COORD_MCP_STATUS_FILE: &str = ".coord-mcp-status";
+pub(crate) const MCP_JSON_FILE: &str = ".mcp.json";
+/// docs
+pub(crate) const COORD_MCP_STATUS_TMP_GLOB: &str = ".coord-mcp-status.tmp-*";
+"#;
+    assert_eq!(
+        parse_runner_roster(fleet, &[coord_mcp]),
+        Some(vec![
+            ".mcp.json".to_string(),
+            "agent-worktrees/".to_string(),
+            ".agent-worktrees/".to_string(),
+            ".coord-mcp-status".to_string(),
+            ".coord-mcp-status.tmp-*".to_string(),
+            ".claude/worktrees/".to_string(),
+        ]),
+    );
+    assert_eq!(
+        parse_runner_roster(fleet, &[]),
+        None,
+        "an unresolvable const path must read as UNKNOWN, not drop the entry"
+    );
+    let missing_one = coord_mcp.replace("COORD_MCP_STATUS_TMP_GLOB", "SOMETHING_ELSE");
+    assert_eq!(parse_runner_roster(fleet, &[missing_one.as_str()]), None);
+    // A prefix-sharing name must not satisfy the lookup.
+    assert_eq!(
+        lookup_str_const("const XMCP_JSON_FILE: &str = \"nope\";", "MCP_JSON_FILE"),
+        None
     );
 }
 
