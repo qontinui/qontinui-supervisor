@@ -67,7 +67,7 @@ pub fn lead_own_process_group(cmd: &mut Command) {
 
 /// Return true if `pid` refers to a live process. Uses `kill(pid, 0)` which
 /// performs the permission/existence check without sending a signal — which is
-/// why it is the one `kill` call outside the unit-test kill guard
+/// why it, with [`group_alive`], stays outside the unit-test kill guard
 /// (`process::test_kill_guard`): signal 0 delivers nothing.
 pub(crate) fn pid_alive(pid: u32) -> bool {
     // SAFETY: `kill` with signal 0 only probes for existence/permission and
@@ -83,6 +83,8 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 
 /// Return true if any process is left in the process group `pgid`
 /// (`kill(-pgid, 0)`; EPERM counts as alive). A group can outlive its leader.
+/// Outside the unit-test kill guard for the same reason as [`pid_alive`]:
+/// signal 0 delivers nothing.
 pub(crate) fn group_alive(pgid: u32) -> bool {
     // SAFETY: signal 0 only probes; a negative pid names the group. Scalars only.
     let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };

@@ -2508,7 +2508,8 @@ mod router_tests {
     /// `Origin` it arrived with.
     type Seen = (String, String, Option<String>);
 
-    /// A stub runner on `127.0.0.1:0` that records every request it receives
+    /// A stub runner on a held ephemeral port
+    /// ([`crate::test_ports::held_ephemeral_tokio_listener`]) that records every request it receives
     /// and answers each with `200 {"ok":true}`.
     async fn stub_runner() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Seen>::new()));

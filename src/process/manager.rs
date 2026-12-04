@@ -3091,7 +3091,10 @@ pub(crate) fn deploy_sidecar(
     let sidecar_tmp = dst_dir.join(format!("{}.tmp-{}", sidecar_name, stem));
     let _ = std::fs::remove_file(&sidecar_tmp);
 
-    let copied = match std::fs::copy(&sidecar_src, &sidecar_tmp) {
+    // Through `copy_executable`, as the runner exe is: the runner execs a
+    // sidecar (the `qontinui-pr` shim), so on Unix no fork of this process may
+    // hold a write descriptor on it.
+    let copied = match copy_executable(&sidecar_src, &sidecar_tmp) {
         Ok(bytes) => bytes,
         Err(e) => {
             let _ = std::fs::remove_file(&sidecar_tmp);
@@ -3640,9 +3643,11 @@ pub(crate) fn apply_non_primary_instance_env_with(
     Ok(root)
 }
 
-/// The primary runner a secondary is told about (`QONTINUI_PRIMARY_PORT`) and
-/// asks for its window placement (`env_forwarders::WindowPositionEnv`): the
-/// registered primary's port, else the conventional default.
+/// The primary runner a secondary is told about (`QONTINUI_PRIMARY_PORT`): the
+/// registered primary's port, else the conventional default. (The window
+/// placement GET, `env_forwarders::WindowPositionEnv`, asks
+/// `SupervisorState::runner_api_port` instead, which a unit-test state starts
+/// on a refused port.)
 ///
 /// A running supervisor always has a registered primary, whoever started the
 /// runner itself: `SupervisorConfig::from_args` seeds
@@ -3651,7 +3656,7 @@ pub(crate) fn apply_non_primary_instance_env_with(
 /// the primary. So the default answers only a state built with no primary,
 /// which `main`, the one production builder of a state, never makes. A test
 /// state registers its primary on a port of its choosing, so a test's spawn
-/// asks that port and never a live primary on 9876.
+/// names that port and never a live primary on 9876.
 pub(crate) async fn primary_runner_port(state: &SharedState) -> u16 {
     state
         .get_primary()

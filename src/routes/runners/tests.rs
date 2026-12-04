@@ -5869,20 +5869,21 @@ async fn a_no_wait_refusal_releases_its_placeholder() {
         .clone()
         .try_acquire_owned()
         .expect("make_state's pool has one free permit");
-    let (id, managed) = reserve_spawn_test_placeholder(&state, 9877).await;
+    let port = crate::test_ports::unheld_port();
+    let (id, managed) = reserve_spawn_test_placeholder(&state, port).await;
     let run_guard = spawn_test_run_guard(&state, &managed).await;
     let body: super::SpawnTestRequest =
         serde_json::from_value(serde_json::json!({"rebuild": true})).expect("a spawn-test body");
 
     let reservation = super::PlaceholderReservation::new(&state, &id, &managed);
     let (status, body, _stderr) =
-        super::execute_spawn_build(state.clone(), body, reservation, 9877, true, run_guard).await;
+        super::execute_spawn_build(state.clone(), body, reservation, port, true, run_guard).await;
 
     assert_eq!(status.as_u16(), 503, "body: {body}");
     assert_eq!(body["error"], "build_pool_full", "body: {body}");
     assert!(
         !state.runners.read().await.contains_key(&id),
-        "a refused no-wait spawn left its never-started placeholder {id} holding port 9877"
+        "a refused no-wait spawn left its never-started placeholder {id} holding port {port}"
     );
 }
 
@@ -5903,7 +5904,7 @@ async fn a_zero_queue_budget_with_a_free_slot_reaches_the_build() {
     let _floors = crate::test_env::build_guard_floors_off().await;
     for spawn in 0..ZERO_BUDGET_SPAWNS {
         let (state, _root) = state_over_an_empty_runner_tree();
-        let port = 9877;
+        let port = crate::test_ports::unheld_port();
         let (id, managed) = reserve_spawn_test_placeholder(&state, port).await;
         let run_guard = spawn_test_run_guard(&state, &managed).await;
         let body: super::SpawnTestRequest = serde_json::from_value(serde_json::json!({

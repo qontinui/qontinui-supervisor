@@ -59,11 +59,13 @@
 //! [`assert_may_signal_group`] in `unix_kill::raw_kill_group`;
 //! [`assert_may_signal_tree`] in `windows::kill_by_pid_tree`. Every kill path
 //! ends in one of them: `stop_runner_by_id`, the purge's Windows `kill_by_port`,
-//! `reap_stale_test_runners`, `reconcile_orphaned_temp_runners` and
-//! `cleanup_orphaned_slot_processes`.
+//! `reap_stale_test_runners`, `reconcile_orphaned_temp_runners`,
+//! `cleanup_orphaned_slot_processes`, `shutdown_sweep::kill_victims` and
+//! `systemd_scope::kill_spawned` (the last two through `unix_kill::kill_group`).
 //!
-//! Two signal sites are exempt, each because of what it can reach.
-//! `unix_kill::pid_alive`'s `kill(pid, 0)` delivers nothing.
+//! Three signal sites are exempt, each because of what it can reach.
+//! `unix_kill::pid_alive`'s `kill(pid, 0)` and `unix_kill::group_alive`'s
+//! `kill(-pgid, 0)` deliver nothing.
 //! `guarded_command::kill_tree` ends the process group (Unix) or JobObject
 //! (Windows) that process-wrap made for a child this process spawned, and
 //! `KillOnDrop` ends the same one when that child is dropped unreaped. Its

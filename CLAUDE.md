@@ -1784,7 +1784,7 @@ through `SupervisorConfig.ambient_user_dirs` (`config::AmbientUserDirs`, above):
 the config (`state::tests::a_state_takes_its_boot_id_from_the_configured_user_dirs`).
 An integration test names `Ignore` or `At` in its struct literal, and
 `config::tests::no_user_dir_resolver_outside_ambient_user_dirs` fails a `Read` named
-outside `from_args`.
+outside `from_args` and the reasoned exceptions it lists.
 
 **A unit-test build reaches no ambient coord either.** `SupervisorConfig.ambient_coord`
 decides where every supervisor path that reaches coord goes: the dev-action

@@ -646,7 +646,9 @@ pub struct SupervisorState {
     /// and `/graphql` proxies forward to it, and the temp-runner spawn asks it
     /// for a placement (`process::env_forwarders`).
     /// Always [`crate::config::RUNNER_API_PORT`] in production; a field only so
-    /// a test can point those callers at a stub runner on an ephemeral port.
+    /// a test can point those callers at a stub runner on an ephemeral port. A
+    /// unit-test state starts on a port that refuses connects
+    /// ([`default_runner_api_port`]), so no test asks a live primary on 9876.
     pub runner_api_port: u16,
     /// Runtime-configurable auto-login credentials for temp test runners.
     /// Set via `POST /test-login` and read by `forward_test_auto_login_env`.
@@ -1855,6 +1857,23 @@ impl SpawnClaimGuard<'_> {
     }
 }
 
+/// The primary runner API port a new [`SupervisorState`] starts with.
+#[cfg(not(test))]
+fn default_runner_api_port() -> u16 {
+    crate::config::RUNNER_API_PORT
+}
+
+/// In a unit test: one port per test process that is bound, never listened on
+/// and kept ([`crate::test_ports::reserve_refused_port`]), so a test that
+/// reaches the proxies or the temp-spawn placement GET is refused at once
+/// instead of asking the live primary on 9876. A test that needs a stub sets
+/// the field itself.
+#[cfg(test)]
+fn default_runner_api_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(crate::test_ports::reserve_refused_port)
+}
+
 impl SupervisorState {
     /// Enter the `(requester, build target)` single flight for a spawn-test
     /// request: either join the build already running for that key, or take an
@@ -2071,7 +2090,7 @@ impl SupervisorState {
             cached_runner_health: RwLock::new(Vec::new()),
             health_cache_notify: Notify::new(),
             http_client,
-            runner_api_port: crate::config::RUNNER_API_PORT,
+            runner_api_port: default_runner_api_port(),
             test_auto_login: RwLock::new(None),
             stopped_runners: Arc::new(RwLock::new(HashMap::new())),
             boot_id,
