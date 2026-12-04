@@ -426,10 +426,13 @@ fn lookup_str_const(source: &str, name: &str) -> Option<String> {
     while let Some(i) = source[from..].find(&needle) {
         let at = from + i;
         from = at + needle.len();
-        let boundary = source[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        // The declaration must open its line (after indentation and an
+        // optional visibility), so a stray `const` inside a string or a
+        // comment the stripper could not see never answers.
+        let line_head = source[..at].rsplit('\n').next().unwrap_or("").trim();
+        let boundary = line_head.is_empty()
+            || line_head == "pub"
+            || (line_head.starts_with("pub(") && line_head.ends_with(')'));
         let Some(rhs) = source[at + needle.len()..].trim_start().strip_prefix('=') else {
             continue;
         };
@@ -469,9 +472,12 @@ fn lookup_str_const(source: &str, name: &str) -> Option<String> {
 /// parses `&str` and yields nothing. Comments are stripped before the brackets
 /// are searched, and the closing `]` is found outside string literals.
 fn parse_runner_roster(source: &str, consts: &[&str]) -> Option<Vec<String>> {
-    let start = source.find("const MANAGED_REPO_EXCLUDES")?;
-    let eq = source[start..].find('=')? + start;
-    let decl = strip_line_comments(&source[eq..]);
+    // Anchor on the comment-stripped source, so an example declaration in a
+    // doc comment above the real one cannot be parsed as the roster.
+    let stripped = strip_line_comments(source);
+    let start = stripped.find("const MANAGED_REPO_EXCLUDES")?;
+    let eq = stripped[start..].find('=')? + start;
+    let decl = &stripped[eq..];
     let open = decl.find('[')?;
 
     // Split on commas outside string literals, stopping at the first `]`
@@ -737,6 +743,12 @@ const MANAGED_REPO_EXCLUDES: &[&str] = &[
     assert_eq!(
         parse_runner_roster(&shadow, &[coord_mcp]).map(|r| r[0].clone()),
         Some(".mcp.json".to_string())
+    );
+    // An example declaration in a doc comment must not become the roster.
+    let doc_example = format!("/// const MANAGED_REPO_EXCLUDES: &[&str] = &[\"x\"];\n{fleet}");
+    assert_eq!(
+        parse_runner_roster(&doc_example, &[coord_mcp]).map(|r| r.len()),
+        Some(6)
     );
     // An unexpected module path is UNKNOWN.
     let other = fleet.replace(
