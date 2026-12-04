@@ -263,7 +263,7 @@ struct RosterSource {
 /// Read the runner's `coord_mcp.rs` beside `fleet.rs`, from the same kind of
 /// source: `$QONTINUI_RUNNER_COORD_MCP_RS` (the CI arm), else the sibling
 /// checkout's `origin/main`. Never a working tree.
-fn runner_coord_mcp_source(sibling: Option<&std::path::Path>) -> Option<String> {
+fn runner_coord_mcp_source(sibling: Option<(&std::path::Path, &str)>) -> Option<String> {
     if let Some(path) = std::env::var_os("QONTINUI_RUNNER_COORD_MCP_RS") {
         let path = PathBuf::from(path);
         return Some(std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -275,11 +275,11 @@ fn runner_coord_mcp_source(sibling: Option<&std::path::Path>) -> Option<String> 
             )
         }));
     }
-    let runner = sibling?;
+    let (runner, sha) = sibling?;
     let show = Command::new("git")
         .arg("-C")
         .arg(runner)
-        .args(["show", "origin/main:src-tauri/src/coord_mcp.rs"])
+        .args(["show", &format!("{sha}:src-tauri/src/coord_mcp.rs")])
         .output()
         .ok()?;
     show.status
@@ -328,41 +328,99 @@ fn runner_roster_source() -> Option<RosterSource> {
         return None;
     }
 
+    // Resolve `origin/main` ONCE and read every file through that sha, so a
+    // fetch between reads cannot pair `fleet.rs` and `coord_mcp.rs` from two
+    // commits. The sha also names the verdict, so it is auditable against a
+    // specific tree rather than "whatever that checkout had fetched".
+    let rev = Command::new("git")
+        .arg("-C")
+        .arg(&runner)
+        .args(["rev-parse", "--verify", "origin/main^{commit}"])
+        .output()
+        .ok()?;
+    if !rev.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    if sha.is_empty() {
+        return None;
+    }
+
     let show = Command::new("git")
         .arg("-C")
         .arg(&runner)
-        .args(["show", "origin/main:src-tauri/src/fleet.rs"])
+        .args(["show", &format!("{sha}:src-tauri/src/fleet.rs")])
         .output()
         .ok()?;
     if !show.status.success() {
         return None;
     }
 
-    // Name the commit, so a verdict is auditable against a specific tree
-    // rather than against "whatever that checkout had fetched".
-    let sha = Command::new("git")
-        .arg("-C")
-        .arg(&runner)
-        .args(["rev-parse", "--short", "origin/main"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-
     Some(RosterSource {
-        label: format!("{}@origin/main ({sha})", runner.display()),
+        label: format!(
+            "{}@origin/main ({})",
+            runner.display(),
+            &sha[..12.min(sha.len())]
+        ),
         source: String::from_utf8_lossy(&show.stdout).into_owned(),
-        consts: runner_coord_mcp_source(Some(&runner)),
+        consts: runner_coord_mcp_source(Some((&runner, &sha))),
     })
+}
+
+/// Remove `//` line comments (doc comments included) that sit OUTSIDE string
+/// literals, keeping the newlines.
+///
+/// Both the array scan and the const lookup run on this, because a comment can
+/// carry exactly the characters they key on: runner `fleet.rs` writes
+/// ``[`X`]`` doc links inside plain `//` comments, and a `]` in a comment inside
+/// the array would otherwise end the array early and yield a SHORTER roster
+/// rather than `None`; a commented-out older `const X: &str = "...";` would
+/// otherwise resolve to a stale value.
+fn strip_line_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        out.push(n);
+                    }
+                }
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Find `const NAME: &str = "value";` in `source` and return `value`.
 ///
-/// Only a plain string-literal initializer is accepted; anything else (a
-/// `concat!`, another const) is `None`, which the caller reports as UNKNOWN.
+/// Comments are stripped first, so a commented-out declaration never answers.
+/// Only a plain string-literal initializer with no escapes is accepted; an
+/// occurrence that is not one is skipped, and if none qualifies the answer is
+/// `None`, which the caller reports as UNKNOWN.
 fn lookup_str_const(source: &str, name: &str) -> Option<String> {
+    let source = strip_line_comments(source);
     let needle = format!("const {name}: &str");
     let mut from = 0;
     while let Some(i) = source[from..].find(&needle) {
@@ -371,84 +429,102 @@ fn lookup_str_const(source: &str, name: &str) -> Option<String> {
         let boundary = source[..at]
             .chars()
             .next_back()
-            .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
-        let after = &source[at + needle.len()..];
-        if !boundary || !after.trim_start().starts_with('=') {
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let Some(rhs) = source[at + needle.len()..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let Some(lit) = rhs.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = lit.find('"') else {
+            continue;
+        };
+        if !boundary || lit[..end].contains('\\') || !lit[end + 1..].trim_start().starts_with(';') {
             continue;
         }
-        let rhs = after.trim_start()[1..].trim_start();
-        let lit = rhs.strip_prefix('"')?;
-        let end = lit.find('"')?;
-        let tail = lit[end + 1..].trim_start();
-        return tail.starts_with(';').then(|| lit[..end].to_string());
+        return Some(lit[..end].to_string());
     }
     None
 }
 
 /// Extract the entries of `MANAGED_REPO_EXCLUDES` from runner source.
 ///
-/// An entry is either a string literal or a path to a `&str` const
-/// (`crate::coord_mcp::MCP_JSON_FILE`). A path is resolved by its last segment
-/// in `fleet.rs` itself first, then in each of `consts` (the runner's
-/// `coord_mcp.rs`). Since runner `a32edd4e4` three entries are paths, and a
-/// literals-only parser read a three-entry roster against this file's six —
-/// the red main this resolution fixes.
+/// An entry is a string literal, a bare `&str` const name (resolved in
+/// `fleet.rs` itself), or `crate::coord_mcp::NAME` (resolved ONLY in `consts`,
+/// the runner's `coord_mcp.rs`, so a same-named const in `fleet.rs` cannot
+/// shadow it). Any other path is unresolvable. Since runner `a32edd4e4` three
+/// entries are `coord_mcp` paths, and a literals-only parser read a
+/// three-entry roster against this file's six — the red main this fixes.
 ///
-/// Returns `None` when the declaration cannot be located, yields no entries,
-/// or holds an entry that cannot be resolved — all three are "could not read
-/// the roster", which the caller reports as UNKNOWN rather than as a mismatch.
-/// An empty or partial parse must never masquerade as a real roster: it would
-/// fail loudly against a correct list here, and (worse) pass vacuously if this
-/// list were ever emptied too.
+/// Returns `None` when the declaration cannot be located, is not closed by
+/// `];`, yields no entries, or holds an entry that cannot be resolved — all
+/// "could not read the roster", which the caller reports as UNKNOWN rather
+/// than as a mismatch. An empty or partial parse must never masquerade as a
+/// real roster: it would fail loudly against a correct list here, and (worse)
+/// pass vacuously if this list were ever emptied too.
 ///
 /// The scan deliberately starts after the `=`. The declaration is
 /// `const MANAGED_REPO_EXCLUDES: &[&str] = &[…]`, so the first `[` following the
 /// name belongs to the *type* `&[&str]`, not to the array — anchoring on it
-/// parses `&str` and yields nothing.
+/// parses `&str` and yields nothing. Comments are stripped before the brackets
+/// are searched, and the closing `]` is found outside string literals.
 fn parse_runner_roster(source: &str, consts: &[&str]) -> Option<Vec<String>> {
     let start = source.find("const MANAGED_REPO_EXCLUDES")?;
     let eq = source[start..].find('=')? + start;
-    let open = source[eq..].find('[')? + eq;
-    let close = source[open..].find(']')? + open;
+    let decl = strip_line_comments(&source[eq..]);
+    let open = decl.find('[')?;
 
-    // Drop `//` comments line by line (no entry contains `//`), then split on
-    // commas outside string literals.
-    let body: String = source[open + 1..close]
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Split on commas outside string literals, stopping at the first `]`
+    // outside one.
     let mut items = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
-    for c in body.chars() {
+    let mut close = None;
+    for (i, c) in decl[open + 1..].char_indices() {
         match c {
             '"' => {
                 in_str = !in_str;
                 cur.push(c);
             }
             ',' if !in_str => items.push(std::mem::take(&mut cur)),
+            ']' if !in_str => {
+                close = Some(open + 1 + i);
+                break;
+            }
             _ => cur.push(c),
         }
     }
+    let close = close?;
     items.push(cur);
+    // The array must be the whole initializer: `];` right after it.
+    if !decl[close + 1..].trim_start().starts_with(';') {
+        return None;
+    }
 
     let mut entries = Vec::new();
     for item in items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
         if let Some(lit) = item.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            if lit.contains('"') || lit.contains('\\') {
+                return None;
+            }
             entries.push(lit.to_string());
             continue;
         }
-        if !item
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
-        {
+        let ident_ok = |n: &str| {
+            !n.is_empty()
+                && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !n.starts_with(|c: char| c.is_ascii_digit())
+        };
+        let value = if let Some(name) = item.strip_prefix("crate::coord_mcp::") {
+            if !ident_ok(name) {
+                return None;
+            }
+            consts.iter().find_map(|src| lookup_str_const(src, name))?
+        } else if ident_ok(item) {
+            lookup_str_const(source, item)?
+        } else {
             return None;
-        }
-        let name = item.rsplit("::").next()?;
-        let value = std::iter::once(source)
-            .chain(consts.iter().copied())
-            .find_map(|src| lookup_str_const(src, name))?;
+        };
         entries.push(value);
     }
     (!entries.is_empty()).then_some(entries)
@@ -633,6 +709,41 @@ pub(crate) const COORD_MCP_STATUS_TMP_GLOB: &str = ".coord-mcp-status.tmp-*";
     );
     let missing_one = coord_mcp.replace("COORD_MCP_STATUS_TMP_GLOB", "SOMETHING_ELSE");
     assert_eq!(parse_runner_roster(fleet, &[missing_one.as_str()]), None);
+    // A `]` inside a comment inside the array must not end it early (review
+    // finding A1): that read a SHORTER roster instead of `None`.
+    let commented = r#"
+const MANAGED_REPO_EXCLUDES: &[&str] = &[
+    crate::coord_mcp::MCP_JSON_FILE, // see [`B`] and a, comma
+    "agent-worktrees/",
+];
+"#;
+    assert_eq!(
+        parse_runner_roster(commented, &[coord_mcp]),
+        Some(vec![
+            ".mcp.json".to_string(),
+            "agent-worktrees/".to_string()
+        ]),
+    );
+    let unclosed = "const MANAGED_REPO_EXCLUDES: &[&str] = &[\"a\", \"b\"] .iter();";
+    assert_eq!(parse_runner_roster(unclosed, &[]), None);
+    // A commented-out older declaration must not answer (A2).
+    let stale = format!("// old: const MCP_JSON_FILE: &str = \".old.json\";\n{coord_mcp}");
+    assert_eq!(
+        lookup_str_const(&stale, "MCP_JSON_FILE"),
+        Some(".mcp.json".to_string())
+    );
+    // A same-named const in fleet.rs must not shadow the coord_mcp one (A3).
+    let shadow = format!("const MCP_JSON_FILE: &str = \"local\";\n{fleet}");
+    assert_eq!(
+        parse_runner_roster(&shadow, &[coord_mcp]).map(|r| r[0].clone()),
+        Some(".mcp.json".to_string())
+    );
+    // An unexpected module path is UNKNOWN.
+    let other = fleet.replace(
+        "crate::coord_mcp::MCP_JSON_FILE",
+        "crate::other::MCP_JSON_FILE",
+    );
+    assert_eq!(parse_runner_roster(&other, &[coord_mcp]), None);
     // A prefix-sharing name must not satisfy the lookup.
     assert_eq!(
         lookup_str_const("const XMCP_JSON_FILE: &str = \"nope\";", "MCP_JSON_FILE"),
