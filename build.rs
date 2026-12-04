@@ -195,24 +195,52 @@ fn emit_self_build_provenance() {
 }
 
 /// Paths whose mtime should re-trigger the provenance capture: `HEAD`,
-/// `packed-refs`, and the file backing the currently checked-out branch.
+/// `packed-refs`, `logs/HEAD`, and the file backing the currently checked-out
+/// branch.
 ///
 /// Resolved through `git rev-parse --git-path` rather than assuming `.git/…`:
 /// this repo is routinely built from linked worktrees, where `.git` is a FILE
-/// and the real ref store lives elsewhere. Silently emitting a non-existent
-/// path would make cargo re-run the script on every build (harmless) or, worse,
-/// look like coverage that is not there.
+/// and the real ref store lives elsewhere.
+///
+/// **Only a path that currently `exists()` is emitted.** `git rev-parse
+/// --git-path <name>` always succeeds and returns *where that file would
+/// live*, whether or not it is there right now — `packed-refs` in particular
+/// is absent on a fresh `actions/checkout@v5` tree, since refs stay loose
+/// until something runs `git gc` / `git pack-refs`. This is NOT harmless to
+/// emit anyway: cargo's `rerun-if-changed` treats a target it cannot find as
+/// perpetually changed, so a missing path here makes `build-script-build`
+/// dirty on *every* cargo invocation, which invalidates every unit depending
+/// on it — i.e. the whole crate, every time. Measured on run
+/// <https://github.com/qontinui/qontinui-supervisor/actions/runs/36232704075>
+/// (plan `2026-09-06-supervisor-ci-recompiles-the-crate-once-per-cargo-test-target`,
+/// Phase 1): `packed-refs` absent → `qontinui-supervisor` recompiled on every
+/// one of five separate cargo invocations in one job.
+///
+/// Skipping an absent path has one hole, and `logs/HEAD` closes it. After
+/// `git gc` / `git pack-refs` the branch's loose ref file is gone, so it is
+/// skipped. A later commit on that branch then recreates the loose ref and
+/// changes neither `HEAD` nor `packed-refs`, so without another watched path the
+/// script would not re-run, and the binary would report the PREVIOUS sha until
+/// the next source edit. `logs/HEAD` (per worktree via `--git-path`) is
+/// appended to on every commit, checkout and reset, so watching it catches that
+/// commit. It is skipped too when absent (reflogs off, or a fresh clone that
+/// has written none). In that case only commits after a pack are missed, and
+/// never the perpetual-dirty rebuild this filter exists to stop.
 fn git_ref_paths() -> Vec<String> {
     let mut paths = Vec::new();
-    for name in ["HEAD", "packed-refs"] {
+    for name in ["HEAD", "packed-refs", "logs/HEAD"] {
         if let Some(p) = git(&["rev-parse", "--git-path", name]) {
-            paths.push(p);
+            if std::path::Path::new(&p).exists() {
+                paths.push(p);
+            }
         }
     }
     // Detached HEAD ⇒ no symbolic ref ⇒ nothing more to watch.
     if let Some(sym) = git(&["symbolic-ref", "-q", "HEAD"]) {
         if let Some(p) = git(&["rev-parse", "--git-path", &sym]) {
-            paths.push(p);
+            if std::path::Path::new(&p).exists() {
+                paths.push(p);
+            }
         }
     }
     paths
