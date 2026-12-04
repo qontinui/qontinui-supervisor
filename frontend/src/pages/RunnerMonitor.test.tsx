@@ -97,14 +97,14 @@ describe('RunnerMonitor task-runs envelope', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
 
-    await waitFor(() => {
-      expect(screen.getByText('0 active')).toBeInTheDocument();
-    });
-
+    // '0 active' and the bare empty state are both true on first render, before
+    // the response settles, so wait on the scope text itself.
     // Empty task_runs must not be readable as "runner idle" without qualification —
     // this is the false-idle reading the envelope change exists to prevent.
-    const emptyState = screen.getByText(/No running task runs/);
-    expect(emptyState.textContent).toContain(SCOPE_TEXT);
+    await waitFor(() => {
+      expect(screen.getByText(/No running task runs/).textContent).toContain(SCOPE_TEXT);
+    });
+    expect(screen.getByText('0 active')).toBeInTheDocument();
   });
 
   it('surfaces a malformed (non-envelope) response through the error path rather than silently showing empty', async () => {
