@@ -3764,7 +3764,7 @@ async fn restart_202_build_source_is_null_for_an_unknown_runner() {
 
 /// Drive the rebuild-and-restart route and return its 202 body. Nothing here
 /// yields after `submit_detached`, so on the current-thread test runtime the
-/// detached stop → build → start never runs; the closed pool is a second
+/// detached build → stop → start never runs; the closed pool is a second
 /// guard against a cargo spawn should it ever be polled. Do not add an
 /// `.await` after the handler returns: for a named runner the task's first
 /// step is a real stop against that runner's port.

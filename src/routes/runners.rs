@@ -1481,7 +1481,7 @@ pub async fn stop_runner(
 /// primary `/runner/restart` path in `routes/runner.rs`). A per-id rebuild runs
 /// a full `cargo build` (~10-30 min when cold/wedged); running it inline blocked
 /// the HTTP request for the whole build and a client disconnect could abandon it
-/// mid-flight. The stop → build → start sequence now runs detached via the
+/// mid-flight. The build → stop → start sequence now runs detached via the
 /// #63 build-submissions state machine ([`submit_detached`], same seam
 /// `/runner/fix-and-rebuild` uses). We return **202** + a `build_id` in ~1s;
 /// callers poll `GET /builds` (or `GET /build/{id}/status`) for the terminal
@@ -1561,7 +1561,7 @@ pub async fn restart_runner(
             state.config.project_dir.clone(),
             None,
             async move {
-                // The exact stop → build → start sequence the handler used to
+                // The exact build → stop → start sequence the handler used to
                 // await inline. Errors are surfaced in the (status, body)
                 // result so they land in /builds — never silently dropped.
                 // `primary` IS a registered runner id, so this route reaches
@@ -1705,7 +1705,7 @@ const REBUILD_AND_RESTART_SOURCE: manager::BuildSource = manager::BuildSource::L
 /// **Detached from the HTTP connection** (mirrors the primary `/runner/restart`
 /// rebuild path). The cargo build is ~10-30 min; running it inline blocked the
 /// request for the whole build and a client disconnect could abandon it
-/// mid-flight. The stop → build → start sequence now runs detached via the
+/// mid-flight. The build → stop → start sequence now runs detached via the
 /// #63 build-submissions state machine ([`submit_detached`]). We return **202**
 /// and a `build_id` immediately; callers poll `GET /builds` (or `GET
 /// /build/{id}/status`) for the terminal outcome (which carries the full
