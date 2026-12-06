@@ -776,7 +776,7 @@ pub async fn restart_runner(
             state.config.project_dir.clone(),
             None,
             async move {
-                // The exact stop → build → start sequence the handler used to
+                // The build → stop → start sequence the handler used to
                 // await inline. Errors are surfaced in the (status, body)
                 // result so they land in /builds AND are logged below — never
                 // silently dropped.

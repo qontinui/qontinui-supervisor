@@ -7695,7 +7695,7 @@ impl BuildTree {
 ///
 /// `restart_requested` is latched `true` only while a restart is genuinely in
 /// flight: it is set after the readiness gate admits the request and cleared
-/// on EVERY exit of the stop → build → start sequence, success or failure
+/// on EVERY exit of the build → stop → start sequence, success or failure
 /// (`restart_after_gate` is the single body; this wrapper clears the flag
 /// once, before matching its result). Before this shape the flag was cleared
 /// only on the success path, so one failed stop or start left it `true` for
@@ -7862,7 +7862,7 @@ pub async fn admit_restart(
 }
 
 /// The back half of [`restart_runner_by_id`]: latch `restart_requested`, run
-/// the stop → (build) → start body, clear the latch on every exit, and record
+/// the (build) → stop → start body, clear the latch on every exit, and record
 /// the outcome.
 ///
 /// `initiated_by` is the dev action this restart belongs to, `None` when nothing
@@ -8218,9 +8218,20 @@ fn after_container_wait(
     Ok(())
 }
 
-/// The stop → (build) → start body of [`restart_runner_by_id`], run only
+/// The (build) → stop → start body of [`restart_runner_by_id`], run only
 /// after the readiness gate admitted the request and `restart_requested` was
 /// latched. Returns the build duration (`None` when no rebuild was asked for).
+///
+/// A rebuild BUILDS FIRST, with the old runner still serving, and only a
+/// successful build goes on to the stop and the start (the swap). A failed
+/// build leaves the old runner running. The runner is down only for the swap,
+/// not for the whole build (2026-12-05: a `force` rebuild stopped the primary at
+/// 13:35:50 and spawned it at 13:58:20 — 22 minutes down for the build alone).
+/// Building beside a live runner is safe because every runner runs a COPY of its
+/// exe (`start_exe_mode_for_runner`), so the build never writes a locked file.
+/// The readiness verdict the restart was admitted on is stale once a build has
+/// run (sessions may have started on the still-serving runner), so the gate is
+/// asked again after the build, before the stop; `force` keeps its meaning there.
 ///
 /// Kept as a separate function so the caller can clear `restart_requested`
 /// exactly once regardless of which step failed — every `?` here lands on the
@@ -8230,7 +8241,7 @@ fn after_container_wait(
 /// it itself, and the mutex is not reentrant. A start that slips in between
 /// makes this one fail `RunnerAlreadyRunning`: ordered, and reported.
 ///
-/// `acted` is set before the stop and before the build are attempted, so the
+/// `acted` is set before the build and before the stop are attempted, so the
 /// caller can tell a failure that acted on the runner from one that did not.
 #[allow(clippy::too_many_arguments)]
 async fn restart_after_gate(
@@ -8247,19 +8258,19 @@ async fn restart_after_gate(
     stop_removed_entry: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<f64>, SupervisorError> {
     // A primary rebuild of origin/main builds in `.spawn-origin_main`, the
-    // container every default spawn-test builds in. Take it BEFORE the stop
-    // and hold it across the stop, the prepare and the build: a wait for it
-    // can last a spawn-test's whole build, and that wait must pass with the
-    // primary still serving, not stopped. After such a wait the readiness
+    // container every default spawn-test builds in. Take it first and hold it
+    // across the prepare and the build: a wait for it can last a spawn-test's
+    // whole build, and that wait (like the build itself) passes with the
+    // primary still serving. After such a wait the readiness
     // verdict this restart was admitted on is stale, so
     // `take_origin_main_container` asks the gate again, before anything stops.
     //
     // Every primary rebuild, from either tree, yields to a stop no restart
     // made that is asked after it was admitted: `yields_to`, read by
     // `admit_restart` before its readiness probe ([`StopsSince`]), and checked
-    // again after any container wait, before the stop, inside it, and after
-    // the build. The build can last most of an hour, and a stop asked in it is
-    // newer than the rebuild whether or not the rebuild had to wait.
+    // again after any container wait, after the build (before the stop) and
+    // inside the stop. The build can last most of an hour, and a stop asked in
+    // it is newer than the rebuild whether or not the rebuild had to wait.
     let is_primary = managed.config.kind().is_primary();
     let container_guard = match yields_to {
         Some(since) if build_tree.compiles_origin_main(is_primary) => {
@@ -8273,6 +8284,75 @@ async fn restart_after_gate(
         let abandoned = since.abandons(&*managed.runner.read().await);
         if let Err(e) = abandoned {
             return Err(rebuild_abandoned(state, e).await);
+        }
+    }
+
+    // Rebuild if requested (global — single binary).
+    //
+    // Phase B: the PRIMARY rebuild defaults to building a fresh `origin/main`
+    // worktree (provenance `origin_main`) so the primary always runs
+    // latest-green-main and never compiles the contested working checkout.
+    // `BuildTree::LiveWorkingTree` is the escape hatch back to the legacy
+    // live-tree build. Non-primary runners (named/temp) keep the legacy
+    // live-tree build unconditionally — origin/main pinning is a
+    // primary-only policy.
+    let build_duration = if rebuild {
+        *acted = true;
+        let build_start = std::time::Instant::now();
+        match &container_guard {
+            Some(container) => primary_rebuild_from_origin_main(state, container).await?,
+            None => crate::build_monitor::run_cargo_build(state).await?,
+        }
+        Some(build_start.elapsed().as_secs_f64())
+    } else {
+        None
+    };
+    // Done with the container: the exe the build produced is in the build
+    // slot, and the start below reads nothing from the tree.
+    drop(container_guard);
+
+    // A stop asked during the build (most of an hour) wins too: the runner is
+    // left as that stop left it (stopped), nothing here stops or starts it,
+    // and the failure reads as one that acted. A stop asked between this check
+    // and the start's lifecycle lock is seen inside the stop below, or not at
+    // all once that stop has run.
+    if let Some(since) = yields_to {
+        let abandoned = since.abandons(&*managed.runner.read().await);
+        if let Err(e) = abandoned {
+            return Err(rebuild_abandoned(state, e).await);
+        }
+    }
+
+    // The build ran with the old runner serving, so the readiness verdict this
+    // restart was admitted on is stale: sessions may have started on it during
+    // the build. Ask again before anything stops. A refusal leaves the old
+    // runner running; the exe the build produced stays in its build slot, so a
+    // later restart without a rebuild starts it. `force` overrides here as it
+    // did at admission. A restart with no rebuild keeps its one decision.
+    if rebuild {
+        if let Err(e) = crate::restart_readiness::enforce(
+            state,
+            managed,
+            crate::restart_readiness::GateAction::Restart,
+            force,
+            intent,
+        )
+        .await
+        {
+            state
+                .logs
+                .emit(
+                    LogSource::Supervisor,
+                    LogLevel::Warn,
+                    format!(
+                        "Rebuild-restart of runner '{}': the build succeeded but the swap was \
+                         refused after it ({}); the old runner keeps running and the new exe \
+                         waits in its build slot",
+                        runner_id, e
+                    ),
+                )
+                .await;
+            return Err(e);
         }
     }
 
@@ -8309,11 +8389,12 @@ async fn restart_after_gate(
         // could refuse a restart the caller was already granted because a
         // session appeared in between. One decision per operator request —
         // unless the request waited for its spawn container first, in which
-        // case `take_origin_main_container` already asked again.
+        // case `take_origin_main_container` already asked again, or it built,
+        // in which case the gate was asked again just above.
         // `intent` rides along so a handoff restart's close-request carries
         // the handoff body and gets the extended graceful wait.
         // A stop requested since the check above abandons it inside the stop,
-        // before anything is latched or killed: nothing acted.
+        // before anything is latched or killed: the stop acted on nothing.
         *acted = true;
         let stopped = match stop_runner_as(
             state,
@@ -8325,7 +8406,8 @@ async fn restart_after_gate(
         .await
         {
             Err(e @ SupervisorError::RebuildAbandoned(_)) => {
-                *acted = false;
+                // The stop acted on nothing; a build before it did.
+                *acted = rebuild;
                 return Err(rebuild_abandoned(state, e).await);
             }
             stopped => stopped?,
@@ -8339,41 +8421,6 @@ async fn restart_after_gate(
         // registry read here would also count a `DELETE` that landed after the
         // lock was released, and re-insert a runner the operator deleted.
         removed_by_its_stop = stopped.removed_entry;
-    }
-
-    // Rebuild if requested (global — single binary).
-    //
-    // Phase B: the PRIMARY rebuild defaults to building a fresh `origin/main`
-    // worktree (provenance `origin_main`) so the primary always runs
-    // latest-green-main and never compiles the contested working checkout.
-    // `BuildTree::LiveWorkingTree` is the escape hatch back to the legacy
-    // live-tree build. Non-primary runners (named/temp) keep the legacy
-    // live-tree build unconditionally — origin/main pinning is a
-    // primary-only policy.
-    let build_duration = if rebuild {
-        *acted = true;
-        let build_start = std::time::Instant::now();
-        match &container_guard {
-            Some(container) => primary_rebuild_from_origin_main(state, container).await?,
-            None => crate::build_monitor::run_cargo_build(state).await?,
-        }
-        Some(build_start.elapsed().as_secs_f64())
-    } else {
-        None
-    };
-    // Done with the container: the exe the build produced is in the build
-    // slot, and the start below reads nothing from the tree.
-    drop(container_guard);
-
-    // A stop asked during the build (most of an hour) wins too: the runner is
-    // left stopped, as that stop asked, and the failure reads as one that
-    // acted. A stop asked between this check and the start's lifecycle lock is
-    // not seen.
-    if let Some(since) = yields_to {
-        let abandoned = since.abandons(&*managed.runner.read().await);
-        if let Err(e) = abandoned {
-            return Err(rebuild_abandoned(state, e).await);
-        }
     }
 
     // Start.

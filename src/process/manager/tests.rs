@@ -6285,14 +6285,21 @@ fn the_primary_rebuild_takes_its_spawn_container_before_the_stop_and_holds_it_th
             "ifletSome(since)=yields_to{",
             "since.abandons(&*managed.runner.read().await);",
             "returnErr(rebuild_abandoned(state,e).await);",
-            "restart_should_stop(",
-            "StopCause::Restart{yields_to},",
-            "Err(e@SupervisorError::RebuildAbandoned(_))=>{*acted=false;",
+            // Build FIRST, with the old runner serving: a failed build never
+            // reaches the stop, so it leaves the old runner running.
             "primary_rebuild_from_origin_main(state,container).await?",
             "drop(container_guard);",
             "ifletSome(since)=yields_to{",
             "since.abandons(&*managed.runner.read().await);",
             "returnErr(rebuild_abandoned(state,e).await);",
+            // The admission verdict is stale after the build: asked again
+            // before anything stops.
+            "ifrebuild{ifletErr(e)=crate::restart_readiness::enforce(state,managed,crate::restart_readiness::GateAction::Restart,force,intent,).await",
+            "returnErr(e);",
+            // Then the swap: stop, start.
+            "restart_should_stop(",
+            "StopCause::Restart{yields_to},",
+            "Err(e@SupervisorError::RebuildAbandoned(_))=>{*acted=rebuild;",
             "start_managed_runner(",
         ],
     );
@@ -6778,9 +6785,9 @@ fn both_restarts_read_what_their_stop_removed_before_their_rebuild() {
     in_order(
         "async fn restart_after_gate(",
         &[
+            "primary_rebuild_from_origin_main(",
             "stop_runner_as(state,runner_id,true,intent,StopCause::Restart{yields_to},).await{",
             "removed_by_its_stop=stopped.removed_entry;",
-            "primary_rebuild_from_origin_main(",
             "StartAs::Restart{removed_by_its_stop,}",
         ],
     );
