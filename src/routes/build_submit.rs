@@ -120,13 +120,7 @@ pub async fn get_status(
 pub async fn get_cache_stats(State(state): State<SharedState>) -> impl IntoResponse {
     let mut stats = state.cache_telemetry.snapshot_json().await;
     if let Some(obj) = stats.as_object_mut() {
-        obj.insert(
-            "bazel_remote".into(),
-            json!({
-                "enabled": state.bazel_remote.enabled(),
-                "url": state.bazel_remote.base_url(),
-            }),
-        );
+        obj.insert("bazel_remote".into(), state.bazel_remote.stats_json());
     }
     (StatusCode::OK, Json(stats)).into_response()
 }

@@ -2,7 +2,7 @@
 //!
 //! `#[ignore]` by default: these need `git`, `python`, the Wave-0
 //! `canonical_diff_hash.py`, and a live `qontinui-canonical-bazel-remote`
-//! at `$QONTINUI_BAZEL_REMOTE_URL` (default `http://localhost:9094`).
+//! at `$QONTINUI_BAZEL_REMOTE_URL` (default `http://127.0.0.1:9094`).
 //! CI boxes without the stack would otherwise fail. Run explicitly:
 //!
 //! ```text
