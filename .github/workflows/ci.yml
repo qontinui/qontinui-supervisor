@@ -28,8 +28,10 @@ on:
   # Two dispatchers: coord's ci_runs_watcher re-runs this workflow on main's tip
   # when that tip's gating run was cancelled or never ran (qontinui-coord
   # crates/coord/src/ci_runs_watcher.rs, `GATING_WORKFLOW_FILE`), and a session
-  # rescuing a PR whose `pull_request` run never fired dispatches it on that
-  # PR's branch by hand.
+  # rescuing a PR for which GitHub created no `pull_request` run at all
+  # dispatches it on that PR's branch by hand. (A bot-opened PR whose runs were
+  # created and refused is coord detector 8's to reopen; a dispatch never
+  # settled one, see schemas-pin-bump.yml.)
   workflow_dispatch:
 
 env:

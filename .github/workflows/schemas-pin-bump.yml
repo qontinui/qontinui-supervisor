@@ -32,17 +32,20 @@ name: schemas pin bump
 # (qontinui-coord crates/coord/src/stuck_pr_watcher/bot_pr_ci_unstarted.rs)
 # closes and reopens such a PR ONCE as coord's orchestrator App. An App's events
 # are not subject to GITHUB_TOKEN's recursion guard, so the `reopened` event
-# starts real `pull_request` runs with jobs, and the PR lands through the train.
-# First measured live here, on #262: ledger row 2026-11-03T13:07:34Z, runs with
-# jobs 4 s later, landed as 967a5c2.
+# starts real `pull_request` runs with jobs, and the PR then goes through the
+# train on that CI's verdict. First measured live here, on #262: a
+# `zero_dispatch_remediation` ledger row with `class: bot_pr_ci_unstarted` at
+# 2026-11-03T13:07:34Z, orchestrator-triggered runs with jobs 4 s later, landed
+# as 967a5c2.
 #
 # There is deliberately NO dispatch step. Until plan
 # 2026-09-28-bot-opened-prs-whose-pull-request-ci-never-starts-wait-in-merge-state-unsettled-forever
 # Phase 3 the job also ran ci.yml by `workflow_dispatch` at the bump branch, on
 # the claim that its check runs would satisfy the PR. They never did: beside the
 # refused `pull_request` suites GitHub's merge state never settled, so coord
-# read #202, #231 and #335 as `merge-state-unsettled` for days with the
-# dispatched CI green, and the reopen runs the same checks anyway.
+# read #202 as `merge-state-unsettled` for four days with the dispatched CI
+# green (#335 was still in that state when this step was removed), and the
+# reopen runs the same checks anyway.
 #
 # If `CLORINDE_AUTOCOMMIT_TOKEN` is ever provisioned to this repo, the job
 # pushes and opens the PR with it instead, `pull_request` runs start on their
