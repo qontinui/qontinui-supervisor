@@ -22,13 +22,32 @@ name: schemas pin bump
 # CREDENTIAL — none beyond GITHUB_TOKEN
 # ---------------------------------------------------------------------------
 #
-# A GITHUB_TOKEN push fires no `pull_request` workflows. Required-check state is
-# read by (repo, head_sha) whatever event produced the check runs, and
-# GITHUB_TOKEN may create PRs here (`can_approve_pull_request_reviews: true`) and
-# may trigger `workflow_dispatch`. So the job pushes, opens a READY PR, and
-# dispatches ci.yml at the bump branch; its check runs land on the head SHA. If
-# `CLORINDE_AUTOCOMMIT_TOKEN` is ever provisioned to this repo, the job pushes
-# with it instead and skips the dispatch.
+# GITHUB_TOKEN may create PRs here (`can_approve_pull_request_reviews: true`),
+# so the job pushes and opens a READY PR with it. GitHub then creates the PR's
+# `pull_request` runs but refuses to START them, because GITHUB_TOKEN caused the
+# event: each concludes `action_required` (or `failure` / `startup_failure`) with
+# ZERO jobs, `triggering_actor` `github-actions[bot]`.
+#
+# coord re-fires them. Detector 8's `bot_pr_ci_unstarted` class
+# (qontinui-coord crates/coord/src/stuck_pr_watcher/bot_pr_ci_unstarted.rs)
+# closes and reopens such a PR ONCE as coord's orchestrator App. An App's events
+# are not subject to GITHUB_TOKEN's recursion guard, so the `reopened` event
+# starts real `pull_request` runs with jobs, and the PR lands through the train.
+# First measured live here, on #262: ledger row 2026-11-03T13:07:34Z, runs with
+# jobs 4 s later, landed as 967a5c2.
+#
+# There is deliberately NO dispatch step. Until plan
+# 2026-09-28-bot-opened-prs-whose-pull-request-ci-never-starts-wait-in-merge-state-unsettled-forever
+# Phase 3 the job also ran ci.yml by `workflow_dispatch` at the bump branch, on
+# the claim that its check runs would satisfy the PR. They never did: beside the
+# refused `pull_request` suites GitHub's merge state never settled, so coord
+# read #202, #231 and #335 as `merge-state-unsettled` for days with the
+# dispatched CI green, and the reopen runs the same checks anyway.
+#
+# If `CLORINDE_AUTOCOMMIT_TOKEN` is ever provisioned to this repo, the job
+# pushes and opens the PR with it instead, `pull_request` runs start on their
+# own, and coord has nothing to re-fire. That is a latency optimisation (no wait
+# for detector 8's dwell and tick), not a requirement.
 #
 # No credential is persisted into .git/config (`persist-credentials: false`):
 # the write token is handed to the one `git push` that needs it, as an
@@ -79,7 +98,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      actions: write # gh workflow run ci.yml on the bump branch
     env:
       REPO: ${{ github.repository }}
       BRANCH: chore/schemas-pin-bump
@@ -97,7 +115,6 @@ jobs:
         | select(.commit.author.email != "41898283+github-actions[bot]@users.noreply.github.com"
         or .commit.committer.email != "41898283+github-actions[bot]@users.noreply.github.com"
         or (.commit.message | test("(?im)^co-authored-by:")))
-      PAT_AVAILABLE: ${{ secrets.CLORINDE_AUTOCOMMIT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -294,22 +311,6 @@ jobs:
           # Always a NEW PR. A closed-unmerged bump PR cannot be reopened: the
           # branch was just rebuilt from main, and GitHub refuses to reopen a PR
           # whose head no longer descends from its head at close. (An OPEN one
-          # cannot exist here: the decide step stops on it.) Nothing runs after
-          # the create in this step, so no later failure can strand the new PR
-          # without the dispatched checks below.
+          # cannot exist here: the decide step stops on it.)
           url="$(gh pr create -R "$REPO" --base main --head "$BRANCH" --title "$title" --body-file "$body")"
           echo "Bump PR: $url"
-
-      - name: Run the required checks on the bump head
-        if: steps.decide.outputs.move == 'true' && steps.guard.outputs.blocked != 'true' && env.PAT_AVAILABLE != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # GITHUB_TOKEN's push fired no pull_request run; workflow_dispatch is
-          # the exception GitHub allows. The check runs land on the head SHA,
-          # which is what coord's head-CI read uses (it reads every check run on the SHA,
-          # whatever event produced it; this repo has no ruleset).
-          gh workflow run ci.yml -R "$REPO" --ref "$BRANCH"
-          echo "Dispatched ci.yml on $BRANCH."
