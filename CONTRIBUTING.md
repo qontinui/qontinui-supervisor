@@ -2,6 +2,8 @@
 
 Thanks for your interest in contributing to qontinui. This document explains how to submit changes and what you're agreeing to when you do.
 
+**Outside pull requests are not accepted at present.** Every change to this repository comes from a branch of this repository, pushed by the maintainer or the maintainer's automation, and a pull request from a fork will not be merged. The terms and steps below are the ones that apply if outside contributions open.
+
 ## License: AGPL-3.0-or-later
 
 This project is licensed under the **GNU Affero General Public License v3 or later** (`AGPL-3.0-or-later`). The full text is in [`LICENSE`](LICENSE).
@@ -20,7 +22,7 @@ All non-trivial contributions require signing the qontinui CLA before they can b
 
 The CLA does **not** transfer copyright. You retain copyright in your contributions; you grant a relicensing right.
 
-**How to sign:** the project uses [cla-assistant.io](https://cla-assistant.io/) — when you open a pull request, the CLA bot will comment with a one-click link. Sign once and the bot remembers you across all qontinui repositories. The CLA text is also kept in [`CLA.md`](CLA.md) for reference.
+**How to sign:** follow [`CLA.md`](CLA.md) §7 — a pull request that adds your name and the date to a `CONTRIBUTORS` file. There is no CLA bot. A signature applies across all qontinui repositories.
 
 Trivial changes (typo fixes, single-line documentation tweaks) do not require a CLA, at the maintainer's discretion.
 
@@ -40,7 +42,7 @@ This repository follows the conventions documented in `CLAUDE.md` (project root)
 2. Make your change. Add tests where appropriate.
 3. Run the local checks (lint, format, tests) — the per-repo `README` documents the exact commands.
 4. Open a pull request against `main`. Describe the *why* in the PR body, not the *what* — the diff already shows the *what*.
-5. Sign the CLA if the bot prompts you.
+5. Sign the CLA as [`CLA.md`](CLA.md) §7 describes, if you have not signed it already.
 6. A maintainer will review. Expect feedback; we keep the bar high because every change becomes part of the shipped product.
 
 ## Reporting bugs / requesting features
