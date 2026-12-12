@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "qontinui-runner-client"
-version = "0.4.2"
+version = "0.4.4"
 dependencies = [
  "qontinui-types",
  "reqwest",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "qontinui-types"
-version = "6.2.0"
+version = "8.0.0"
 dependencies = [
  "base64",
  "chrono",
