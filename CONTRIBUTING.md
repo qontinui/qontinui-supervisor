@@ -33,14 +33,15 @@ This repository follows the conventions documented in `CLAUDE.md` (project root)
 - Edit existing files in preference to creating new ones; keep changes scoped to the task.
 - No comments unless the *why* is non-obvious. Don't narrate what well-named code already says.
 - No backwards-compatibility shims unless explicitly requested.
-- For Python: Black + ruff. For TypeScript/JavaScript: project's Prettier + ESLint config. For Rust: `cargo fmt` + `cargo clippy`.
-- Run the test suite before opening a PR. CI will reject unformatted or lint-failing code.
+- Rust: format with `cargo fmt`, lint with `cargo clippy -- -D warnings`, and test with `cargo test`, on the toolchain `rust-toolchain.toml` pins. The crate depends on `../qontinui-schemas` by path (`Cargo.toml`), so check out [qontinui-schemas](https://github.com/qontinui/qontinui-schemas) beside this repository, at the commit `.github/sibling-pins.conf` names, before building (`bash .github/scripts/schemas-pin.sh checkout ..` does that on bash 4.4 or later, and resets an existing `../qontinui-schemas` checkout, discarding its uncommitted changes and its untracked and ignored files).
+- Frontend (`frontend/`, Node 20 as CI uses): install with `npm ci`, then type-check with `npx tsc --noEmit`, lint with `npm run lint` (ESLint, `frontend/eslint.config.js`), check formatting with `npm run format:check` (Prettier, `frontend/.prettierrc`), and test with `npm test` (Vitest).
+- CI (`.github/workflows/ci.yml`, on every pull request) runs all of the above: the `Rust Check` job runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and `cargo build`, and the `Frontend Check` job runs the frontend commands plus `npm run build`. The same workflow also runs `CI script tests` and `Compose Parity (cross-repo fixture drift)`, and `.github/workflows/powershell-parse.yml` parses every `.ps1`/`.psm1` file. `pre-commit run --all-files` (`.pre-commit-config.yaml`) runs `cargo fmt -- --check`, `cargo clippy -- -D warnings` and the YAML, TOML, large-file and merge-conflict checks, but not the tests or the frontend checks.
 
 ## Submitting a change
 
 1. Fork the repository and create a feature branch.
 2. Make your change. Add tests where appropriate.
-3. Run the local checks (lint, format, tests) — the per-repo `README` documents the exact commands.
+3. Run the local checks (format, lint, tests, and the frontend checks if you touched `frontend/`) — the Code style section above names the commands.
 4. Open a pull request against `main`. Describe the *why* in the PR body, not the *what* — the diff already shows the *what*.
 5. Sign the CLA as [`CLA.md`](CLA.md) §7 describes, if you have not signed it already.
 6. A maintainer will review. Expect feedback; we keep the bar high because every change becomes part of the shipped product.
