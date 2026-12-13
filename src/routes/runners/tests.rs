@@ -10,8 +10,8 @@
 //! state as `None`.
 use super::{
     attach_build_slot_id, attach_build_tree, attach_spawn_identity, check_dist_freshness,
-    probe_runner_health, spawn_abandoned_body, wait_out_queue_timeout, FrontendStaleReason,
-    ProbeOutcome, SpawnBuildTree,
+    probe_failure_status, probe_request_timeout, probe_runner_health, spawn_abandoned_body,
+    wait_out_queue_timeout, FrontendStaleReason, ProbeOutcome, SpawnBuildTree,
 };
 use crate::build_monitor::BuildPhase;
 use crate::source_scan::production_span;
@@ -4065,11 +4065,14 @@ async fn register_live_named_runner(
     state.runners.write().await.insert(id.to_string(), managed);
 }
 
-/// `probe_runner_health` over a port nothing answers on reports the process
-/// alive from the entry's pid, which is what reaches spawn-test's 502
-/// `runner_started_but_unresponsive` arm. The exit monitor owns the child, so
-/// the pid is the only thing left to ask. A pid that has exited, and no pid at
-/// all, report it dead (spawn-test's 500 `runner_died_during_startup`).
+/// `probe_runner_health` over a port nothing answers on reads death from the
+/// spawn ring entry THIS action started, never the registry pid (which the
+/// health cache and the stale-runner sweep clear, or which can name another
+/// spawn). A live ring pid is alive, so spawn-test answers 502
+/// `runner_started_but_unresponsive`. Only a stamped exit or a dead ring pid
+/// is exited (500 `runner_died_during_startup`), and a later spawn (a crash
+/// restart) does not hide it. No entry of this action is unknown (502, stated
+/// as `unknown`, with no pid).
 #[tokio::test]
 async fn a_live_process_that_never_answers_reaches_the_unresponsive_arm() {
     let mut exited = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
@@ -4087,32 +4090,256 @@ async fn a_live_process_that_never_answers_reaches_the_unresponsive_arm() {
     let state: crate::state::SharedState = Arc::new(crate::state::SupervisorState::new(config));
     let dead_port = crate::test_ports::reserve_refused_port();
     let id = "named-never-answers";
-    let mut config = crate::config::RunnerConfig::default_primary();
-    config.id = id.to_string();
-    config.port = dead_port;
-    let managed = Arc::new(crate::state::ManagedRunner::new(config, false));
-    state
-        .runners
-        .write()
-        .await
-        .insert(id.to_string(), managed.clone());
+    let action = uuid::Uuid::new_v4();
+    let other_action = uuid::Uuid::new_v4();
 
-    for (pid, expected_alive) in [
-        (Some(std::process::id()), true),
-        (Some(exited_pid), false),
-        (None, false),
-    ] {
-        managed.runner.write().await.pid = pid;
-        match probe_runner_health(&state, id, dead_port, 0).await {
-            ProbeOutcome::Failed {
-                child_alive,
-                pid: reported,
-                ..
-            } => {
-                assert_eq!(child_alive, expected_alive, "pid {pid:?}");
-                assert_eq!(reported, pid);
+    // Each ring entry: (pid, initiator, exit stamped), oldest first.
+    type Entry = (Option<u32>, Option<uuid::Uuid>, bool);
+    struct Case {
+        what: &'static str,
+        ring: Vec<Entry>,
+        expected: &'static str,
+        pid: Option<u32>,
+        status: axum::http::StatusCode,
+    }
+    let me = Some(std::process::id());
+    let cases = [
+        Case {
+            what: "live ring pid",
+            ring: vec![(me, Some(action), false)],
+            expected: "alive",
+            pid: me,
+            status: axum::http::StatusCode::BAD_GATEWAY,
+        },
+        Case {
+            what: "exit stamped by the exit monitor",
+            ring: vec![(me, Some(action), true)],
+            expected: "exited",
+            pid: me,
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        },
+        Case {
+            what: "ring pid no longer alive",
+            ring: vec![(Some(exited_pid), Some(action), false)],
+            expected: "exited",
+            pid: Some(exited_pid),
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        },
+        Case {
+            what: "own exit stamped, then a crash-watchdog respawn that is alive",
+            ring: vec![
+                (Some(exited_pid), Some(action), true),
+                (me, Some(other_action), false),
+            ],
+            expected: "exited",
+            pid: Some(exited_pid),
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        },
+        Case {
+            what: "no ring entry",
+            ring: vec![],
+            expected: "unknown",
+            pid: None,
+            status: axum::http::StatusCode::BAD_GATEWAY,
+        },
+        Case {
+            what: "only another action's spawn, which is alive",
+            ring: vec![(me, Some(other_action), false)],
+            expected: "unknown",
+            pid: None,
+            status: axum::http::StatusCode::BAD_GATEWAY,
+        },
+    ];
+
+    for case in cases {
+        let mut config = crate::config::RunnerConfig::default_primary();
+        config.id = id.to_string();
+        config.port = dead_port;
+        let managed = Arc::new(crate::state::ManagedRunner::new(config, false));
+        {
+            let mut ring = managed.recent_spawns.write().await;
+            let base = chrono::Utc::now();
+            for (i, (pid, initiated_by, exit_stamped)) in case.ring.iter().enumerate() {
+                let spawned_at = base + chrono::Duration::milliseconds(i as i64 * 10);
+                ring.push(crate::state::SpawnMarker::new(
+                    spawned_at,
+                    *pid,
+                    None,
+                    *initiated_by,
+                ));
+                if *exit_stamped {
+                    assert!(ring.stamp_exit(spawned_at, spawned_at, None));
+                }
+            }
+        }
+        // The registry pid names the LIVE process in every case: it must
+        // decide neither the verdict nor the reported pid.
+        managed.runner.write().await.pid = me;
+        state
+            .runners
+            .write()
+            .await
+            .insert(id.to_string(), managed.clone());
+
+        match probe_runner_health(&state, id, dead_port, 0, Some(action)).await {
+            ProbeOutcome::Failed { liveness, pid, .. } => {
+                assert_eq!(liveness.label(), case.expected, "{}", case.what);
+                assert_eq!(
+                    probe_failure_status(&liveness).0,
+                    case.status,
+                    "{}",
+                    case.what
+                );
+                assert_eq!(pid, case.pid, "{}", case.what);
             }
             ProbeOutcome::Healthy { .. } => panic!("nothing answers on port {dead_port}"),
+        }
+    }
+}
+
+/// A `/health` stub on an unheld loopback port that answers 200 after `delay`,
+/// or never answers when `delay` is `None` (the connection is accepted and
+/// held). Returns its port.
+async fn slow_health_stub(delay: Option<std::time::Duration>) -> u16 {
+    let app = axum::Router::new().route(
+        "/health",
+        axum::routing::get(move || async move {
+            match delay {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+            axum::Json(serde_json::json!({"success": true, "data": {"gitSha": "stub"}}))
+        }),
+    );
+    let port = crate::test_ports::unheld_port();
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .expect("listen on the stub's unheld port");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+/// Regression for plan
+/// `2026-12-13-supervisor-spawn-test-health-probe-times-out-each-request-at-500ms`:
+/// a runner whose `/health` answers slower than the old 500 ms per-request
+/// bound, inside the probe window, is Healthy. On 77d62b0 every such request
+/// was discarded and the probe returned Failed after the whole window.
+#[tokio::test]
+async fn a_health_answer_slower_than_half_a_second_inside_the_window_is_healthy() {
+    let port = slow_health_stub(Some(std::time::Duration::from_millis(800))).await;
+    let (config, _root) = crate::config::config_over_an_empty_runner_tree();
+    let state: crate::state::SharedState = Arc::new(crate::state::SupervisorState::new(config));
+    match probe_runner_health(&state, "test-slow-health", port, 5000, None).await {
+        ProbeOutcome::Healthy {
+            elapsed_ms,
+            git_sha,
+            ..
+        } => {
+            assert!(
+                elapsed_ms >= 700,
+                "answered after the stub's delay: {elapsed_ms}ms"
+            );
+            assert_eq!(git_sha.as_deref(), Some("stub"));
+        }
+        ProbeOutcome::Failed { elapsed_ms, .. } => {
+            panic!("an 800 ms /health inside a 5000 ms window failed after {elapsed_ms}ms")
+        }
+    }
+}
+
+/// Guard: the window still bounds the probe. A runner that accepts the
+/// connection and never answers fails within the window plus one floor-sized
+/// last request, not after the 15 s per-request cap.
+#[tokio::test]
+async fn a_health_endpoint_that_never_answers_fails_within_the_window() {
+    let port = slow_health_stub(None).await;
+    let (config, _root) = crate::config::config_over_an_empty_runner_tree();
+    let state: crate::state::SharedState = Arc::new(crate::state::SupervisorState::new(config));
+    let started = std::time::Instant::now();
+    match probe_runner_health(&state, "test-never-answers", port, 1500, None).await {
+        ProbeOutcome::Failed { liveness, .. } => {
+            assert_eq!(liveness.label(), "unknown", "no registered runner, no ring");
+        }
+        ProbeOutcome::Healthy { .. } => panic!("the stub never answers"),
+    }
+    let took = started.elapsed();
+    let bound = std::time::Duration::from_millis(
+        1500 + crate::config::RUNNER_HEALTH_PROBE_MIN_REQUEST_MS + 1000,
+    );
+    assert!(took <= bound, "probe took {took:?}, bound {bound:?}");
+}
+
+/// The per-request bound is the window left, capped and floored.
+#[test]
+fn each_probe_request_is_bounded_by_the_window_left() {
+    use std::time::Duration;
+    let cap = Duration::from_millis(crate::config::RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS);
+    let floor = Duration::from_millis(crate::config::RUNNER_HEALTH_PROBE_MIN_REQUEST_MS);
+    assert_eq!(
+        probe_request_timeout(Duration::from_secs(60), Duration::ZERO),
+        cap
+    );
+    assert_eq!(
+        probe_request_timeout(Duration::from_secs(5), Duration::from_secs(1)),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        probe_request_timeout(Duration::from_secs(5), Duration::from_secs(6)),
+        floor
+    );
+    assert!(
+        cap.as_millis() > 10_120,
+        "the cap sits above the measured /health tail"
+    );
+}
+
+/// Guard: no `/health` reader keeps a literal per-request timeout. The 500 ms
+/// literal in the post-spawn probe is what discarded answering runners; every
+/// reader now names its bound in `config`.
+#[test]
+fn no_health_reader_keeps_a_literal_per_request_timeout() {
+    let readers: [(&str, &str, &str); 6] = [
+        (
+            "routes/runners.rs",
+            include_str!("../runners.rs"),
+            "async fn probe_runner_health(",
+        ),
+        (
+            "routes/runners.rs",
+            include_str!("../runners.rs"),
+            "async fn execute_spawn_build_inner(",
+        ),
+        (
+            "routes/runners.rs",
+            include_str!("../runners.rs"),
+            "async fn spawn_named_inner(",
+        ),
+        (
+            "process/port.rs",
+            include_str!("../../process/port.rs"),
+            "pub async fn check_http_health(",
+        ),
+        (
+            "health_cache.rs",
+            include_str!("../../health_cache.rs"),
+            "async fn fetch_runner_health_body(",
+        ),
+        (
+            "process/manager.rs",
+            include_str!("../../process/manager.rs"),
+            "async fn rebuild_and_restart_latched(",
+        ),
+    ];
+    for (file, src, signature) in readers {
+        let body = crate::source_scan::fn_body(src, signature)
+            .unwrap_or_else(|| panic!("{file}: `{signature}` not found"));
+        for literal in ["from_millis(500)", "from_secs(3)"] {
+            assert!(
+                !body.contains(literal),
+                "{file} `{signature}` keeps a literal /health timeout `{literal}`"
+            );
         }
     }
 }
@@ -4733,7 +4960,7 @@ async fn probe_stores_a_panic_from_this_spawn_however_long_the_probe_ran() {
         .unwrap();
         *managed.panic_log_dir.write().await = Some(dir);
 
-        match probe_runner_health(&state, id, dead_port, 50).await {
+        match probe_runner_health(&state, id, dead_port, 50, None).await {
             ProbeOutcome::Failed { recent_panic, .. } => {
                 assert_eq!(
                     recent_panic.is_some(),
@@ -4838,7 +5065,7 @@ async fn a_boot_panic_survives_the_teardown_panic_that_overwrote_the_log() {
         "the boot panicked before its API bound",
     );
 
-    match probe_runner_health(&state, id, dead_port, 50).await {
+    match probe_runner_health(&state, id, dead_port, 50, None).await {
         ProbeOutcome::Failed { recent_panic, .. } => {
             assert!(recent_panic.is_some(), "the probe stored no boot panic")
         }

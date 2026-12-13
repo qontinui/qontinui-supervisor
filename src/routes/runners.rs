@@ -2100,10 +2100,17 @@ pub struct SpawnTestRequest {
     ///
     /// Outcomes:
     /// - Probe succeeds: response includes `health_probe_ms` (elapsed ms).
-    /// - Probe times out and child is alive: returns HTTP 502
-    ///   `runner_started_but_unresponsive` and stops/cleans the runner.
-    /// - Probe times out and child has died: returns HTTP 500
+    /// - Probe times out and the spawn ring shows the spawn exited (exit
+    ///   stamped, or its pid gone): returns HTTP 500
     ///   `runner_died_during_startup` and stops/cleans the runner.
+    /// - Probe times out and the spawn is alive, or its liveness is unknown:
+    ///   returns HTTP 502 `runner_started_but_unresponsive` and stops/cleans
+    ///   the runner.
+    ///
+    /// Both failure bodies carry `process_liveness` (`alive` | `exited` |
+    /// `unknown`) and `process_liveness_evidence`. Each `/health` request is
+    /// bounded by the window left, capped at
+    /// `config::RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS`.
     #[serde(default = "default_health_probe_timeout")]
     pub health_probe_timeout_ms: u64,
     #[serde(default)]
@@ -5318,17 +5325,26 @@ async fn execute_spawn_build_inner(
     // - `health_probe_timeout_ms == 0` skips the probe entirely (escape hatch).
     // - On success: continue to the existing flow with `health_probe_ms` in the
     //   response body.
-    // - On timeout + child alive: return 502 `runner_started_but_unresponsive`,
-    //   stop the runner, and let the next spawn try fresh.
-    // - On timeout + child dead: return 500 `runner_died_during_startup`, stop,
-    //   and clean up.
+    // - On timeout, the spawn ring decides (`manager::spawn_liveness`): only a
+    //   spawn whose exit is recorded (or whose pid is gone) returns 500
+    //   `runner_died_during_startup`; alive and unknown return 502
+    //   `runner_started_but_unresponsive`. Either way the runner is stopped
+    //   and cleaned up, and the body carries `process_liveness`.
     let mut health_probe_ms: Option<u64> = None;
     let mut probed_git_sha: Option<String> = None;
     // The child's own `coordCredential` block, from the last `/health` body
     // the supervisor read (the probe, then the `wait` loop's success).
     let mut child_health_body: Option<serde_json::Value> = None;
     if body.health_probe_timeout_ms > 0 {
-        match probe_runner_health(state, id, port, body.health_probe_timeout_ms).await {
+        match probe_runner_health(
+            state,
+            id,
+            port,
+            body.health_probe_timeout_ms,
+            Some(action_id),
+        )
+        .await
+        {
             ProbeOutcome::Healthy {
                 elapsed_ms,
                 git_sha,
@@ -5341,7 +5357,7 @@ async fn execute_spawn_build_inner(
             }
             ProbeOutcome::Failed {
                 elapsed_ms,
-                child_alive,
+                liveness,
                 pid,
                 recent_logs,
                 recent_panic,
@@ -5352,8 +5368,10 @@ async fn execute_spawn_build_inner(
                         LogSource::Supervisor,
                         LogLevel::Warn,
                         format!(
-                            "Test runner '{}' failed health probe after {}ms (alive={}); stopping.",
-                            name, elapsed_ms, child_alive
+                            "Test runner '{}' failed health probe after {}ms (process_liveness={}); stopping.",
+                            name,
+                            elapsed_ms,
+                            liveness.label()
                         ),
                     )
                     .await;
@@ -5403,17 +5421,7 @@ async fn execute_spawn_build_inner(
                 }
                 state.notify_health_change();
 
-                let (status, error_kind) = if child_alive {
-                    (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        "runner_started_but_unresponsive",
-                    )
-                } else {
-                    (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "runner_died_during_startup",
-                    )
-                };
+                let (status, error_kind) = probe_failure_status(&liveness);
 
                 let body = json!({
                     "error": error_kind,
@@ -5421,6 +5429,11 @@ async fn execute_spawn_build_inner(
                     "pid": pid,
                     "port": port,
                     "elapsed_ms": elapsed_ms,
+                    // `alive` | `exited` | `unknown`: what decided the 500/502
+                    // split, with the spawn-ring evidence behind it. `unknown`
+                    // is stated, never defaulted to either side.
+                    "process_liveness": liveness.label(),
+                    "process_liveness_evidence": liveness.evidence_json(),
                     "recent_logs": recent_logs,
                     // Phase 2b: structured startup panic from
                     // `runner-panic.log`, when the runner died during
@@ -5449,10 +5462,7 @@ async fn execute_spawn_build_inner(
         let poll_interval = std::time::Duration::from_secs(2);
         let start = std::time::Instant::now();
         let health_url = format!("{}/health", runner_loopback_base(port));
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+        let client = reqwest::Client::new();
 
         state
             .logs
@@ -5484,7 +5494,15 @@ async fn execute_spawn_build_inner(
 
             tokio::time::sleep(poll_interval).await;
 
-            match client.get(&health_url).send().await {
+            match client
+                .get(&health_url)
+                .timeout(crate::config::health_wait_request_timeout(
+                    timeout,
+                    start.elapsed(),
+                ))
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     healthy = true;
                     side.answered_at.get_or_insert_with(chrono::Utc::now);
@@ -6224,7 +6242,13 @@ enum ProbeOutcome {
     },
     Failed {
         elapsed_ms: u64,
-        child_alive: bool,
+        /// Whether THIS spawn is alive, exited or unknown, from the spawn
+        /// ring (`manager::spawn_liveness`), never the registry `pid`, which
+        /// is cleared on weaker evidence than an exit.
+        liveness: manager::SpawnLiveness,
+        /// This spawn's pid from the ring; `None` when the ring holds no
+        /// entry for it. Never the registry pid, which can belong to another
+        /// spawn of the same runner.
         pid: Option<u32>,
         recent_logs: Vec<String>,
         /// Parsed startup panic from `runner-panic.log` when the runner
@@ -6237,27 +6261,62 @@ enum ProbeOutcome {
     },
 }
 
+/// The status and error token of a failed post-spawn probe. Only a spawn the
+/// ring shows EXITED is reported as having died; an alive spawn and an
+/// unknown one are both "started but unresponsive", so a missing reading is
+/// never rendered as a death.
+fn probe_failure_status(
+    liveness: &manager::SpawnLiveness,
+) -> (axum::http::StatusCode, &'static str) {
+    match liveness {
+        manager::SpawnLiveness::Exited { .. } => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "runner_died_during_startup",
+        ),
+        manager::SpawnLiveness::Alive { .. } | manager::SpawnLiveness::Unknown { .. } => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            "runner_started_but_unresponsive",
+        ),
+    }
+}
+
+/// The per-request bound for one probe attempt: the time the probe window has
+/// left, capped at `config::RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS` and floored
+/// at `config::RUNNER_HEALTH_PROBE_MIN_REQUEST_MS`, so a slow `/health` is
+/// waited for as long as the window allows and the last attempt is still a
+/// real request.
+fn probe_request_timeout(
+    window: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> std::time::Duration {
+    crate::config::health_wait_request_timeout(window, elapsed)
+}
+
 /// Poll `GET http://127.0.0.1:{port}/health` every 200ms until it succeeds or
-/// `timeout_ms` elapses. On failure, also reports whether the child process
-/// is still alive and snapshots the last 20 log lines from the runner's
-/// per-runner buffer.
+/// `timeout_ms` elapses. Each request is bounded by the window left
+/// ([`probe_request_timeout`]), not by a fixed short timeout: a bound under
+/// the box's `/health` tail discarded a runner that was answering, and the
+/// spawn was then stopped as dead. On failure, also reports whether the spawn
+/// `action_id` started is alive, exited or unknown (from the spawn ring) and
+/// snapshots the last 20 log lines from the runner's per-runner buffer.
 async fn probe_runner_health(
     state: &SharedState,
     runner_id: &str,
     port: u16,
     timeout_ms: u64,
+    action_id: Option<uuid::Uuid>,
 ) -> ProbeOutcome {
     let timeout = std::time::Duration::from_millis(timeout_ms);
     let interval = std::time::Duration::from_millis(200);
     let start = std::time::Instant::now();
     let url = format!("{}/health", runner_loopback_base(port));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(500))
-        .build()
-        .unwrap_or_default();
+    let client = reqwest::Client::new();
 
     loop {
-        if let Ok(resp) = client.get(&url).send().await {
+        let request = client
+            .get(&url)
+            .timeout(probe_request_timeout(timeout, start.elapsed()));
+        if let Ok(resp) = request.send().await {
             if resp.status().is_success() {
                 // Extract gitSha from the /health body while we have it
                 // (best-effort; an old runner won't include the field).
@@ -6288,14 +6347,20 @@ async fn probe_runner_health(
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    // Determine if the child process is still alive and capture its pid. The
-    // exit monitor owns the child and clears the pid when it exits, so a pid
-    // that is still recorded and alive is the process that never answered.
-    let pid = match state.get_runner(runner_id).await {
-        Some(managed) => managed.runner.read().await.pid,
-        None => None,
+    // Whether THIS spawn is still alive, from its spawn-ring entry: the exit
+    // monitor stamps `exited_at` there, and the entry's pid is the one the OS
+    // reported at the spawn. The registry `pid` is not evidence of death: the
+    // health cache and the stale-runner sweep clear it while the process lives.
+    let liveness = match state.get_runner(runner_id).await {
+        Some(managed) => {
+            let spawns = managed.recent_spawns.read().await;
+            manager::spawn_liveness(&spawns, action_id, crate::process::proc_kill::pid_alive)
+        }
+        None => manager::SpawnLiveness::Unknown {
+            reason: "runner_not_registered",
+        },
     };
-    let child_alive = pid.is_some_and(crate::process::proc_kill::pid_alive);
+    let pid = liveness.pid();
 
     let recent_logs = recent_runner_log_lines(state, runner_id, 20).await;
 
@@ -6345,7 +6410,7 @@ async fn probe_runner_health(
 
     ProbeOutcome::Failed {
         elapsed_ms,
-        child_alive,
+        liveness,
         pid,
         recent_logs,
         recent_panic: Box::new(recent_panic),
@@ -6811,10 +6876,7 @@ async fn spawn_named_inner(
         let poll_interval = std::time::Duration::from_secs(2);
         let start = std::time::Instant::now();
         let health_url = format!("{}/health", runner_loopback_base(port));
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+        let client = reqwest::Client::new();
 
         state
             .logs
@@ -6846,7 +6908,15 @@ async fn spawn_named_inner(
 
             tokio::time::sleep(poll_interval).await;
 
-            match client.get(&health_url).send().await {
+            match client
+                .get(&health_url)
+                .timeout(crate::config::health_wait_request_timeout(
+                    timeout,
+                    start.elapsed(),
+                ))
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     healthy = true;
                     answered_at.get_or_insert_with(chrono::Utc::now);

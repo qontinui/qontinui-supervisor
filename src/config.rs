@@ -881,6 +881,47 @@ pub const RUNNER_TEARDOWN_FORCE_EXIT_BUDGET_MS: u64 = 25_000;
 /// the endpoint returns as soon as the event is queued — if it hangs, the
 /// runner is already unhealthy and we want to fall through to kill quickly.
 pub const RUNNER_GRACEFUL_STOP_REQUEST_TIMEOUT_MS: u64 = 500;
+/// Per-request bound on one `GET /health` sent to a runner by a reader that
+/// WAITS for it to come up: spawn-test's post-spawn probe and the spawn-test,
+/// spawn-named and rebuild-and-restart (`rebuild_and_restart_latched`) wait
+/// loops. Every one of them also clamps each request to its window's time
+/// left ([`health_wait_request_timeout`]), so a hung `/health` cannot carry a
+/// wait past its deadline. Sized above the measured tail, not
+/// the median: `/health` on a loaded box has been sampled between 296 ms and
+/// 10120 ms, and a bound under that tail discards a runner that IS answering
+/// (plan `2026-12-13-supervisor-spawn-test-health-probe-times-out-each-request-at-500ms`:
+/// a 500 ms bound made an 85 s probe stop a serving debug runner). For these
+/// readers a longer bound only delays a verdict; it never manufactures one.
+/// The probe additionally clamps each request to the window it has left
+/// ([`RUNNER_HEALTH_PROBE_MIN_REQUEST_MS`] is the floor).
+pub const RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS: u64 = 15_000;
+/// The shortest per-request bound the post-spawn probe gives its last
+/// attempt, so a window nearly spent still sends a real request rather than
+/// a zero-length one.
+pub const RUNNER_HEALTH_PROBE_MIN_REQUEST_MS: u64 = 250;
+
+/// The per-request bound for one `GET /health` of a waiting reader: the time
+/// its window has left, capped at [`RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS`]
+/// and floored at [`RUNNER_HEALTH_PROBE_MIN_REQUEST_MS`].
+pub fn health_wait_request_timeout(
+    window: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> std::time::Duration {
+    let cap = std::time::Duration::from_millis(RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS);
+    let floor = std::time::Duration::from_millis(RUNNER_HEALTH_PROBE_MIN_REQUEST_MS);
+    window.saturating_sub(elapsed).min(cap).max(floor)
+}
+/// Per-request bound on one `GET /health` sent by a PERIODIC reader: the
+/// health-cache refresher (`port::is_runner_responding`,
+/// `health_cache::fetch_runner_health_body`) and the callers that share
+/// `check_http_health`. Deliberately NOT [`RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS`]:
+/// the refresher probes every runner in turn inside one 2 s tick, and counts
+/// wedge escalation in ticks (`UNRESPONSIVE_ESCALATION_TICKS` = 15 is read as
+/// ~30 s), so each request a wedged runner (port held, never answers) holds
+/// open stalls every other runner's health and stretches the serving
+/// watchdog's escalation by the same factor. A slow answer here is not lost:
+/// the next tick asks again, and liveness is derived from the run of ticks.
+pub const RUNNER_HEALTH_TICK_REQUEST_TIMEOUT_MS: u64 = 3_000;
 // --- Cargo build watchdogs ---
 //
 // A cargo build is bounded by TWO budgets, not one wall-clock cap:

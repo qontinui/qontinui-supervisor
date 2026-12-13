@@ -2893,6 +2893,126 @@ pub(crate) fn newest_spawn_is_up(
     pid_of_newest_spawn_if_up(started_at, spawns).is_some()
 }
 
+/// Whether the spawn a dev action started is alive, has exited, or cannot be
+/// told apart, read off the runner's spawn ring rather than its registry
+/// `pid`. The registry pid is cleared on weak evidence too (a health-cache
+/// tick, the stale-runner sweep), so its absence is not proof of death; the
+/// ring entry's `exited_at` is stamped only by the exit monitor that watched
+/// the process. [`newest_spawn_is_up`] collapses "exited" and "unknown" into
+/// one `false`; spawn-test's verdict needs them apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpawnLiveness {
+    /// The spawn's own pid is alive.
+    Alive {
+        pid: u32,
+        spawned_at: chrono::DateTime<chrono::Utc>,
+    },
+    /// The exit monitor stamped this spawn's exit, or its pid is no longer
+    /// alive (an exit inside the monitor's stamping lag).
+    Exited {
+        pid: Option<u32>,
+        spawned_at: chrono::DateTime<chrono::Utc>,
+        exited_at: Option<chrono::DateTime<chrono::Utc>>,
+        evidence: &'static str,
+    },
+    /// No positive evidence either way.
+    Unknown { reason: &'static str },
+}
+
+impl SpawnLiveness {
+    /// The wire label: `alive` | `exited` | `unknown`.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Alive { .. } => "alive",
+            Self::Exited { .. } => "exited",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
+
+    /// The spawn's pid, when the ring recorded one for it.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Alive { pid, .. } => Some(*pid),
+            Self::Exited { pid, .. } => *pid,
+            Self::Unknown { .. } => None,
+        }
+    }
+
+    /// The evidence behind the label, for a failure body.
+    pub(crate) fn evidence_json(&self) -> serde_json::Value {
+        match self {
+            Self::Alive { pid, spawned_at } => serde_json::json!({
+                "source": "spawn_ring",
+                "evidence": "spawn_pid_alive",
+                "pid": pid,
+                "spawned_at": spawned_at,
+            }),
+            Self::Exited {
+                pid,
+                spawned_at,
+                exited_at,
+                evidence,
+            } => serde_json::json!({
+                "source": "spawn_ring",
+                "evidence": evidence,
+                "pid": pid,
+                "spawned_at": spawned_at,
+                "exited_at": exited_at,
+            }),
+            Self::Unknown { reason } => serde_json::json!({
+                "source": "spawn_ring",
+                "evidence": reason,
+            }),
+        }
+    }
+}
+
+/// [`SpawnLiveness`] of the spawn `action_id` started: the ring entry that names
+/// `action_id` as its initiator, wherever it sits, so a later spawn (a crash
+/// restart, another start) does not hide this spawn's recorded exit. No entry
+/// naming the action, or no action given, reads `Unknown`, never another
+/// spawn's state. `pid_alive` is injected so a test can decide it; production
+/// passes [`crate::process::proc_kill::pid_alive`].
+pub(crate) fn spawn_liveness(
+    spawns: &crate::state::SpawnRing,
+    action_id: Option<uuid::Uuid>,
+    pid_alive: impl Fn(u32) -> bool,
+) -> SpawnLiveness {
+    let Some(action_id) = action_id else {
+        return SpawnLiveness::Unknown {
+            reason: "spawn_identity_not_given",
+        };
+    };
+    let Some(spawn) = spawns.spawn_of_action(action_id) else {
+        return SpawnLiveness::Unknown {
+            reason: "no_spawn_of_this_action_recorded",
+        };
+    };
+    if spawn.exited_at.is_some() {
+        return SpawnLiveness::Exited {
+            pid: spawn.pid,
+            spawned_at: spawn.spawned_at,
+            exited_at: spawn.exited_at,
+            evidence: "exit_stamped_by_exit_monitor",
+        };
+    }
+    match spawn.pid {
+        None => SpawnLiveness::Unknown {
+            reason: "spawn_pid_not_recorded",
+        },
+        Some(pid) if pid_alive(pid) => SpawnLiveness::Alive {
+            pid,
+            spawned_at: spawn.spawned_at,
+        },
+        Some(pid) => SpawnLiveness::Exited {
+            pid: Some(pid),
+            spawned_at: spawn.spawned_at,
+            exited_at: None,
+            evidence: "spawn_pid_not_alive",
+        },
+    }
+}
+
 /// The pid behind [`newest_spawn_is_up`].
 fn pid_of_newest_spawn_if_up(
     started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -8696,14 +8816,19 @@ async fn rebuild_and_restart_latched(
         let start = std::time::Instant::now();
         let port = managed.config.port;
         let health_url = format!("{}/health", crate::loopback::runner_loopback_base(port));
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+        let client = reqwest::Client::new();
 
         while start.elapsed() < timeout {
             tokio::time::sleep(poll_interval).await;
-            if let Ok(resp) = client.get(&health_url).send().await {
+            if let Ok(resp) = client
+                .get(&health_url)
+                .timeout(crate::config::health_wait_request_timeout(
+                    timeout,
+                    start.elapsed(),
+                ))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     wait_ms = start.elapsed().as_millis() as u64;
                     break;

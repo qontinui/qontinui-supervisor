@@ -425,6 +425,16 @@ impl SpawnRing {
                 .is_some_and(|next| next.spawned_at <= at)
     }
 
+    /// The newest entry `action_id` started, wherever it sits in the ring: a
+    /// later spawn (a crash restart, another start) does not hide it. `None`
+    /// when no entry names the action.
+    pub fn spawn_of_action(&self, action_id: Uuid) -> Option<&SpawnMarker> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|spawn| spawn.initiated_by == Some(action_id))
+    }
+
     /// The newest spawn recorded, `None` until this supervisor starts the
     /// runner.
     pub fn newest(&self) -> Option<&SpawnMarker> {

@@ -2087,6 +2087,8 @@ The signature table is deliberately wider than rustc diagnostics — it covers a
 
 ## Diagnosing failed runner spawns
 
+**Which of the two codes a failed post-spawn probe returns is decided by the spawn ring, not the registry `pid`** (`manager::spawn_liveness`; plan `2026-12-13-supervisor-spawn-test-health-probe-times-out-each-request-at-500ms`). `500 runner_died_during_startup` means the ring shows THIS spawn exited — its exit monitor stamped `exited_at`, or its pid is gone. `502 runner_started_but_unresponsive` means the spawn is alive **or its liveness is unknown** (no ring entry, or the newest entry is another action's spawn). Both bodies carry `process_liveness: "alive" | "exited" | "unknown"` and `process_liveness_evidence` naming what decided it; `unknown` is stated, never folded into either side. The registry `pid` used to decide, and the health cache and the stale-runner sweep clear it while the process lives, so a living runner could read as dead. **Each probe request is bounded by the window left** (capped at `config::RUNNER_HEALTH_WAIT_REQUEST_TIMEOUT_MS`, 15 s, floored at 250 ms), not by a fixed 500 ms: `/health` on a loaded box answers in up to ~10 s, and the 500 ms bound made an 85 s probe stop a runner that was serving. The spawn-test, spawn-named and rebuild-and-restart wait loops share that 15 s bound; the health-cache refresher keeps its own 3 s (`RUNNER_HEALTH_TICK_REQUEST_TIMEOUT_MS`), because it probes every runner in turn each 2 s tick and counts wedge escalation in ticks.
+
 When a temp runner dies during startup (`spawn-test` returns `error: runner_died_during_startup`), the supervisor surfaces three diagnostic surfaces:
 
 | Endpoint | Returns |

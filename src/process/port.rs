@@ -83,7 +83,9 @@ pub fn is_port_listening(port: u16) -> bool {
 pub async fn check_http_health(port: u16, path: &str) -> bool {
     let url = format!("{}{}", crate::loopback::loopback_base(port), path);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_millis(
+            crate::config::RUNNER_HEALTH_TICK_REQUEST_TIMEOUT_MS,
+        ))
         .build();
 
     let client = match client {

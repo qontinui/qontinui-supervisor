@@ -476,14 +476,17 @@ fn truncate_reason(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Fetch `{runner_url}/health` with a 3-second timeout and parse the
+/// Fetch `{runner_url}/health` with the tick reader's per-request bound
+/// (`config::RUNNER_HEALTH_TICK_REQUEST_TIMEOUT_MS`) and parse the
 /// runner's self-reported UI error + derived status. Returns `None` if the
 /// endpoint is unreachable, the body fails to parse, or the request times
 /// out — callers treat that as "no signal" and fall back to port-level state.
 async fn fetch_runner_health_body(port: u16) -> Option<RunnerHealthBody> {
     let url = format!("{}/health", crate::loopback::runner_loopback_base(port));
     let client = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(3))
+        .timeout(StdDuration::from_millis(
+            crate::config::RUNNER_HEALTH_TICK_REQUEST_TIMEOUT_MS,
+        ))
         .build()
         .ok()?;
     let resp = client.get(&url).send().await.ok()?;
