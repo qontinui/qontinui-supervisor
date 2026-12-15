@@ -730,10 +730,12 @@ pub(crate) async fn resolve_device_bearer_cached_for(
 /// Reached from `symbol_watcher` (lib crate only), so the binary crate,
 /// which compiles `fleet` without it, sees it unused outside tests.
 ///
-/// [`resolve_device_bearer_cached_for`] that skips the cache READ and always
-/// runs the cascade, then stores what it learned — for a caller whose request
-/// was just refused 401 with the cached token. A cached miss is bypassed too.
-/// The transport guard still runs first.
+/// [`resolve_device_bearer_cached_for`] for a caller whose request was just
+/// refused 401: it skips the cache READ (a cached miss too) and asks the
+/// runner mint ONLY — the seeded rungs would return the refused token again,
+/// since their expiry check cannot see a revocation or a wrong tenant. A
+/// minted token is stored; finding none leaves the cache as it was. The
+/// transport guard still runs first.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn resolve_device_bearer_refreshed_for(
     base: &str,
@@ -775,13 +777,29 @@ async fn resolve_device_bearer_cached_at(
             _ => {}
         }
     }
-    let resolved = resolve_device_bearer(sources).await;
+    // A forced refresh follows a 401 on the token this cascade handed out.
+    // The seeded rungs are static and their expiry check cannot see a
+    // revocation or a token minted for another tenant, so re-reading them
+    // would hand back the refused token and never reach the mint: the
+    // refresh asks the mint alone.
+    let resolved = if force {
+        let mint_only = DeviceSources {
+            seeded: Seeded::Skip,
+            ..sources.clone()
+        };
+        resolve_device_bearer(&mint_only).await
+    } else {
+        resolve_device_bearer(sources).await
+    };
     let entry = match &resolved {
         Some((token, source)) if fresh(token) => Some(CachedBearer::Hit {
             token: token.clone(),
             source,
         }),
         Some(_) => None,
+        // A refresh that found nothing leaves the cache alone: the seeded
+        // token stays valid for the other callers sharing the slot.
+        None if force => None,
         None => Some(CachedBearer::Miss {
             until: now + NEGATIVE_BEARER_CACHE_SECS,
         }),
@@ -2503,6 +2521,7 @@ mod tests {
         invoke_body: serde_json::Value,
         invoke_hits: Arc<Mutex<u32>>,
         evaluate_hits: Arc<Mutex<u32>>,
+        evaluate_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     }
 
     const EVALUATE_TOKEN: &str = "eval.minted.token";
@@ -2516,8 +2535,12 @@ mod tests {
             .into_response()
     }
 
-    async fn mock_evaluate(State(st): State<RunnerMock>) -> axum::response::Response {
+    async fn mock_evaluate(
+        State(st): State<RunnerMock>,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
         *st.evaluate_hits.lock().unwrap() += 1;
+        st.evaluate_bodies.lock().unwrap().push(body);
         Json(serde_json::json!({"data": {"result": {"value": EVALUATE_TOKEN}}})).into_response()
     }
 
@@ -2527,13 +2550,30 @@ mod tests {
         invoke_status: u16,
         invoke_body: serde_json::Value,
     ) -> (String, Arc<Mutex<u32>>, Arc<Mutex<u32>>) {
+        let (base, inv, eval, _bodies) =
+            spawn_runner_mock_with_bodies(invoke_status, invoke_body).await;
+        (base, inv, eval)
+    }
+
+    /// [`spawn_runner_mock`], also returning the evaluate door's request bodies.
+    async fn spawn_runner_mock_with_bodies(
+        invoke_status: u16,
+        invoke_body: serde_json::Value,
+    ) -> (
+        String,
+        Arc<Mutex<u32>>,
+        Arc<Mutex<u32>>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
         let st = RunnerMock {
             invoke_status,
             invoke_body,
             invoke_hits: Arc::new(Mutex::new(0)),
             evaluate_hits: Arc::new(Mutex::new(0)),
+            evaluate_bodies: Arc::new(Mutex::new(Vec::new())),
         };
         let (inv, eval) = (Arc::clone(&st.invoke_hits), Arc::clone(&st.evaluate_hits));
+        let bodies = Arc::clone(&st.evaluate_bodies);
         let app = Router::new()
             .route(MINT_INVOKE_PATH, post(mock_invoke))
             .route(MINT_EVALUATE_PATH, post(mock_evaluate))
@@ -2542,7 +2582,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://127.0.0.1:{port}"), inv, eval)
+        (format!("http://127.0.0.1:{port}"), inv, eval, bodies)
     }
 
     /// A minted token with a live `exp` is reused: two lookups, one mint.
@@ -2619,6 +2659,20 @@ mod tests {
         let _ = resolve_device_bearer_cached_for(base, &sources).await;
         assert_eq!(*inv.lock().unwrap(), 2, "and stored what it found");
 
+        // A refresh skips a live seeded token and asks the mint.
+        let refused = jwt_with(serde_json::json!({"exp": chrono::Utc::now().timestamp() + 7200}));
+        let env_seeded = DeviceSources {
+            seeded: Seeded::Fixed {
+                env: Some(refused.clone()),
+                file: None,
+            },
+            ..DeviceSources::fixture(&mint)
+        };
+        let (got, source) = resolve_device_bearer_refreshed_for(base, &env_seeded).await;
+        assert_eq!(got.as_deref(), Some(token.as_str()));
+        assert_eq!(source, SOURCE_RUNNER_MINT);
+        assert_eq!(*inv.lock().unwrap(), 3);
+
         let seeded = jwt_with(serde_json::json!({"exp": chrono::Utc::now().timestamp() + 7200}));
         let fixed = DeviceSources {
             seeded: Seeded::Fixed {
@@ -2632,7 +2686,7 @@ mod tests {
         assert_eq!(source, SOURCE_FILE);
         assert_eq!(
             *inv.lock().unwrap(),
-            2,
+            3,
             "a seeded rung short-circuits the mint"
         );
         clear_bearer_cache();
@@ -2699,6 +2753,37 @@ mod tests {
             assert_eq!(*inv.lock().unwrap(), 1);
             assert_eq!(*eval.lock().unwrap(), 1, "status {status}");
         }
+    }
+
+    /// The evaluate fallback names a declared tenant as an invoke argument,
+    /// embedded as a JSON string literal; with none it invokes bare.
+    #[tokio::test]
+    async fn mint_evaluate_fallback_carries_the_tenant() {
+        let (base, _inv, eval, bodies) =
+            spawn_runner_mock_with_bodies(404, serde_json::json!({"error": "unknown command"}))
+                .await;
+        assert_eq!(
+            mint_device_jwt_at(&base, Some("t-1")).await.as_deref(),
+            Some(EVALUATE_TOKEN)
+        );
+        assert_eq!(*eval.lock().unwrap(), 1);
+        let expression = bodies.lock().unwrap()[0]["expression"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            expression,
+            r#"window.__TAURI__.core.invoke("get_coord_device_token", { tenantId: "t-1" })"#
+        );
+
+        let (base, _inv, _eval, bodies) =
+            spawn_runner_mock_with_bodies(404, serde_json::json!({"error": "unknown command"}))
+                .await;
+        let _ = mint_device_jwt_at(&base, None).await;
+        assert_eq!(
+            bodies.lock().unwrap()[0]["expression"],
+            r#"window.__TAURI__.core.invoke("get_coord_device_token")"#
+        );
     }
 
     /// An expired token from the invoke door is no credential — and not a

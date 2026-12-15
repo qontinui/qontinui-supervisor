@@ -96,8 +96,9 @@ const REJECTED_BEARER_SECS: i64 = 60;
 /// from the PRIMARY runner's UI Bridge naming `$QONTINUI_TENANT_ID` when set.
 /// That cascade carries the transport guard (no header to a cleartext
 /// non-loopback base), the token cache and the negative cache. A 401 on a
-/// credentialed write re-resolves once, bypassing the cache, and retries only
-/// with a DIFFERENT token; a token refused and re-resolved unchanged is
+/// credentialed write re-resolves once from the runner mint alone (bypassing
+/// the cache and the seeded rungs, which would return the refused token), and
+/// retries only with a DIFFERENT token; a token refused and re-resolved unchanged is
 /// withheld for [`REJECTED_BEARER_SECS`]. The token is never logged and the
 /// header value is marked sensitive.
 pub struct HttpTransport {
@@ -166,7 +167,7 @@ impl HttpTransport {
     }
 
     /// POST `req` to `url` with the resolved bearer. On a 401 to a
-    /// credentialed write, re-resolve once (bypassing the cache) and retry
+    /// credentialed write, re-resolve once from the runner mint alone and retry
     /// when that yields a different token; an anonymous 401 is final.
     async fn post_claim(
         &self,
@@ -760,6 +761,29 @@ mod tests {
         write(&t).await;
         assert_eq!(seen.lock().unwrap().last().cloned().flatten(), bearer(&b));
         assert_eq!(bodies.lock().unwrap().len(), 2);
+        clear_bearer_cache();
+    }
+
+    #[tokio::test]
+    async fn a_refused_env_token_falls_through_to_the_runner_mint() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let (env_t, mint_t) = (live("revoked-env"), live("minted"));
+        // Coord refuses the first (env-credentialed) write only.
+        let (base, seen) = stub_coord(|n, _| n == 1).await;
+        let (runner, bodies) = stub_runner(vec![Some(mint_t.clone())]).await;
+        let t = transport(&base, sources(Some(env_t.clone()), None, &runner));
+        assert_eq!(write(&t).await, AcquireOutcome::Claimed);
+        assert_eq!(*seen.lock().unwrap(), vec![bearer(&env_t), bearer(&mint_t)]);
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            1,
+            "the refresh asked the mint"
+        );
+        // The minted token is now the cached one; the env token is not re-read.
+        write(&t).await;
+        assert_eq!(seen.lock().unwrap()[2], bearer(&mint_t));
+        assert_eq!(bodies.lock().unwrap().len(), 1);
         clear_bearer_cache();
     }
 
