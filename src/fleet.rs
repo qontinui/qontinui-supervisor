@@ -227,7 +227,7 @@ fn build_budget_payload(
 /// Env var carrying a coord device JWT, checked first. This is the
 /// fleet-wide convention (`/coord-revive`, `render-memory-cache.ps1`,
 /// `qontinui-runner`'s own tooling all read the same name).
-pub(crate) const DEVICE_JWT_ENV: &str = "COORD_DEVICE_JWT";
+const DEVICE_JWT_ENV: &str = "COORD_DEVICE_JWT";
 
 /// How long the UI-Bridge mint may take before we give up and publish
 /// unauthenticated. Deliberately shorter than the publish's own budget: a
@@ -238,7 +238,7 @@ const MINT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Gate so the no-credential warning is logged at most once per process.
 static MISSING_BEARER_WARNED: std::sync::Once = std::sync::Once::new();
 
-pub(crate) fn device_jwt_file_path() -> Option<PathBuf> {
+fn device_jwt_file_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".qontinui").join("coord-device-jwt"))
 }
 
@@ -291,11 +291,31 @@ fn looks_like_jwt(token: &str) -> bool {
 pub(crate) struct DeviceSources {
     /// Reads the device identity (`~/.qontinui/machine.json` in production).
     pub(crate) machine: fn() -> Option<MachineFile>,
-    /// Whether the operator-seedable rungs (`$COORD_DEVICE_JWT`,
-    /// `~/.qontinui/coord-device-jwt`) are consulted before the mint.
-    pub(crate) read_seeded: bool,
+    /// Whether, and from where, the operator-seedable rungs
+    /// (`$COORD_DEVICE_JWT`, `~/.qontinui/coord-device-jwt`) are consulted
+    /// before the mint.
+    pub(crate) seeded: Seeded,
     /// The runner whose UI Bridge mints a device JWT; `None` mints nothing.
     pub(crate) mint_base: Option<String>,
+    /// The tenant the mint names (`{"args":{"tenantId":..}}`), from
+    /// `$QONTINUI_TENANT_ID` under [`DeviceSources::ambient`]. `None` asks for
+    /// the runner's default slot, which a multi-slot runner refuses.
+    pub(crate) tenant_id: Option<String>,
+}
+
+/// Where [`resolve_device_bearer`] reads the operator-seedable rungs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Seeded {
+    /// Not consulted.
+    Skip,
+    /// This box: `$COORD_DEVICE_JWT`, then `~/.qontinui/coord-device-jwt`.
+    Ambient,
+    /// Test-only: fixed values standing in for the env var and the file.
+    #[cfg(test)]
+    Fixed {
+        env: Option<String>,
+        file: Option<String>,
+    },
 }
 
 impl DeviceSources {
@@ -320,8 +340,9 @@ impl DeviceSources {
     fn none() -> Self {
         Self {
             machine: no_machine,
-            read_seeded: false,
+            seeded: Seeded::Skip,
             mint_base: None,
+            tenant_id: None,
         }
     }
 
@@ -351,10 +372,14 @@ impl DeviceSources {
         // pays a doomed IPv6 connect before the socket that answers.
         Self {
             machine: load_machine_file,
-            read_seeded: true,
+            seeded: Seeded::Ambient,
             mint_base: Some(crate::loopback::runner_loopback_base(
                 crate::config::RUNNER_API_PORT,
             )),
+            tenant_id: std::env::var("QONTINUI_TENANT_ID")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
         }
     }
 }
@@ -367,8 +392,9 @@ impl DeviceSources {
     pub(crate) fn fixture(mint_base: &str) -> Self {
         Self {
             machine: fixture_machine,
-            read_seeded: false,
+            seeded: Seeded::Skip,
             mint_base: Some(mint_base.to_string()),
+            tenant_id: None,
         }
     }
 }
@@ -417,7 +443,7 @@ const MINT_EVALUATE_PATH: &str = "/ui-bridge/control/page/evaluate";
 /// the runner is UNPAIRED: the evaluate door would ask the same store the
 /// same question, so falling through would only spend a second round trip
 /// on a known answer.
-async fn mint_device_jwt_at(base: &str) -> Option<String> {
+async fn mint_device_jwt_at(base: &str, tenant: Option<&str>) -> Option<String> {
     let client = reqwest::Client::builder()
         .timeout(MINT_TIMEOUT)
         // The mint targets the loopback. reqwest honours `HTTP_PROXY` /
@@ -429,9 +455,15 @@ async fn mint_device_jwt_at(base: &str) -> Option<String> {
         .ok()?;
     let base = base.trim_end_matches('/');
 
+    // A named tenant rides INSIDE `args`; `{}` keeps the default-slot
+    // request every runner build understands.
+    let body = match tenant {
+        Some(t) => serde_json::json!({ "args": { "tenantId": t } }),
+        None => serde_json::json!({}),
+    };
     let resp = client
         .post(format!("{base}{MINT_INVOKE_PATH}"))
-        .json(&serde_json::json!({}))
+        .json(&body)
         .send()
         .await
         .ok()?;
@@ -441,7 +473,7 @@ async fn mint_device_jwt_at(base: &str) -> Option<String> {
             "fleet: runner answered the invoke mint door {status} (build without the invoke \
              entry) — falling back to page/evaluate"
         );
-        return mint_via_page_evaluate(&client, base).await;
+        return mint_via_page_evaluate(&client, base, tenant).await;
     }
     if !status.is_success() {
         return None;
@@ -452,13 +484,26 @@ async fn mint_device_jwt_at(base: &str) -> Option<String> {
 
 /// The WebView fallback: evaluate `get_coord_device_token` in the runner's
 /// page. Only reached when the invoke door says it does not exist.
-async fn mint_via_page_evaluate(client: &reqwest::Client, base: &str) -> Option<String> {
+async fn mint_via_page_evaluate(
+    client: &reqwest::Client,
+    base: &str,
+    tenant: Option<&str>,
+) -> Option<String> {
     // `PageEvaluateRequest` is `rename_all = "camelCase"` — `await_promise`
     // would be silently dropped (no `deny_unknown_fields`) and default to
     // false. `timeoutMs` bounds the runner-side evaluation so giving up at
     // MINT_TIMEOUT does not strand an orphaned 10s evaluation on the runner.
+    // The tenant is embedded as a JSON string literal, which is also a valid
+    // JS string literal, so no value can break out of the expression.
+    let expression = match tenant {
+        Some(t) => format!(
+            "window.__TAURI__.core.invoke(\"get_coord_device_token\", {{ tenantId: {} }})",
+            serde_json::Value::String(t.to_string())
+        ),
+        None => "window.__TAURI__.core.invoke(\"get_coord_device_token\")".to_string(),
+    };
     let body = serde_json::json!({
-        "expression": "window.__TAURI__.core.invoke(\"get_coord_device_token\")",
+        "expression": expression,
         "awaitPromise": true,
         "timeoutMs": MINT_TIMEOUT.as_millis() as u64,
     });
@@ -481,7 +526,7 @@ async fn mint_via_page_evaluate(client: &reqwest::Client, base: &str) -> Option<
 /// runner's "unpaired" answer and
 /// yields `None` quietly; `success: false` (the command rejected — e.g. the
 /// store is unreadable) yields `None` too.
-pub(crate) fn parse_invoked_token(body: &serde_json::Value, now: i64) -> Option<String> {
+fn parse_invoked_token(body: &serde_json::Value, now: i64) -> Option<String> {
     if body.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
         warn!(
             "fleet: the runner rejected the get_coord_device_token invoke (success=false) — \
@@ -552,19 +597,27 @@ pub(crate) const SOURCE_RUNNER_MINT: &str = "runner UI Bridge mint";
 /// structurally cannot answer there. On a workstation running a signed-in
 /// primary runner, rung 3 is the one that resolves.
 ///
-/// Rungs 1 and 2 are read only when `sources.read_seeded`; rung 3 asks
+/// Rungs 1 and 2 are read only when `sources.seeded` is not `Skip`; rung 3 asks
 /// `sources.mint_base`, and is skipped when that is `None`.
 ///
 /// Private on purpose: every caller goes through [`resolve_device_bearer_for`],
 /// which applies the transport guard first, so no publish can put a device
 /// JWT on a cleartext non-loopback wire.
 async fn resolve_device_bearer(sources: &DeviceSources) -> Option<(String, &'static str)> {
-    if sources.read_seeded {
-        let env_token = std::env::var(DEVICE_JWT_ENV).ok();
-        let file_token = match device_jwt_file_path() {
-            Some(p) => tokio::fs::read_to_string(p).await.ok(),
-            None => None,
-        };
+    let seeded_values = match &sources.seeded {
+        Seeded::Skip => None,
+        Seeded::Ambient => {
+            let env_token = std::env::var(DEVICE_JWT_ENV).ok();
+            let file_token = match device_jwt_file_path() {
+                Some(p) => tokio::fs::read_to_string(p).await.ok(),
+                None => None,
+            };
+            Some((env_token, file_token))
+        }
+        #[cfg(test)]
+        Seeded::Fixed { env, file } => Some((env.clone(), file.clone())),
+    };
+    if let Some((env_token, file_token)) = seeded_values {
         if let Some(seeded) = select_seeded_bearer(
             env_token.as_deref(),
             file_token.as_deref(),
@@ -574,7 +627,7 @@ async fn resolve_device_bearer(sources: &DeviceSources) -> Option<(String, &'sta
         }
     }
     let mint_base = sources.mint_base.as_deref()?;
-    mint_device_jwt_at(mint_base)
+    mint_device_jwt_at(mint_base, sources.tenant_id.as_deref())
         .await
         .map(|token| (token, SOURCE_RUNNER_MINT))
 }
@@ -629,14 +682,27 @@ enum CachedBearer {
 }
 
 /// The sources a cache entry was resolved from: whether the seeded rungs were
-/// read, and the runner the mint asked.
-type BearerCacheKey = (bool, Option<String>);
+/// read, the runner the mint asked, and the tenant it named.
+type BearerCacheKey = (Seeded, Option<String>, Option<String>);
 
 /// One slot, process-global. A test that reaches it with sources that read an
 /// identity (`DeviceSources::fixture`) over an https or loopback base must
-/// hold `tests::BEARER_CACHE_TESTS`, or it races the cache tests.
+/// hold [`BEARER_CACHE_TESTS`], or it races the cache tests.
 static BEARER_CACHE: std::sync::Mutex<Option<(BearerCacheKey, CachedBearer)>> =
     std::sync::Mutex::new(None);
+
+/// The bearer cache is process-global, so every test that reaches it with
+/// identity-reading sources runs one at a time (this lock) and starts from an
+/// empty cache ([`clear_bearer_cache`]). Crate-visible so callers' tests in
+/// other modules serialize on the same lock.
+#[cfg(test)]
+pub(crate) static BEARER_CACHE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Test-only: empty the bearer cache.
+#[cfg(test)]
+pub(crate) fn clear_bearer_cache() {
+    *BEARER_CACHE.lock().unwrap() = None;
+}
 
 /// How long a failed lookup is remembered, so a box with no usable token (a
 /// signed-out, unpaired or wedged runner and nothing seeded) does not pay the
@@ -658,23 +724,43 @@ pub(crate) async fn resolve_device_bearer_cached_for(
     base: &str,
     sources: &DeviceSources,
 ) -> ResolvedBearer {
-    resolve_device_bearer_cached_at(base, sources, chrono::Utc::now().timestamp()).await
+    resolve_device_bearer_cached_at(base, sources, chrono::Utc::now().timestamp(), false).await
+}
+
+/// Reached from `symbol_watcher` (lib crate only), so the binary crate,
+/// which compiles `fleet` without it, sees it unused outside tests.
+///
+/// [`resolve_device_bearer_cached_for`] that skips the cache READ and always
+/// runs the cascade, then stores what it learned — for a caller whose request
+/// was just refused 401 with the cached token. A cached miss is bypassed too.
+/// The transport guard still runs first.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn resolve_device_bearer_refreshed_for(
+    base: &str,
+    sources: &DeviceSources,
+) -> ResolvedBearer {
+    resolve_device_bearer_cached_at(base, sources, chrono::Utc::now().timestamp(), true).await
 }
 
 async fn resolve_device_bearer_cached_at(
     base: &str,
     sources: &DeviceSources,
     now: i64,
+    force: bool,
 ) -> ResolvedBearer {
     if !transport_may_carry_bearer(base) {
         return (None, SOURCE_WITHHELD);
     }
-    let key: BearerCacheKey = (sources.read_seeded, sources.mint_base.clone());
-    if key == (false, None) {
+    let key: BearerCacheKey = (
+        sources.seeded.clone(),
+        sources.mint_base.clone(),
+        sources.tenant_id.clone(),
+    );
+    if key.0 == Seeded::Skip && key.1.is_none() {
         return (None, SOURCE_NONE);
     }
     let fresh = |token: &str| jwt_exp(token).is_some_and(|exp| exp > now + EXPIRY_SKEW_SECS);
-    if let Ok(guard) = BEARER_CACHE.lock() {
+    if let Some(guard) = BEARER_CACHE.lock().ok().filter(|_| !force) {
         match guard.as_ref() {
             Some((cached_key, CachedBearer::Hit { token, source }))
                 if *cached_key == key && fresh(token) =>
@@ -780,7 +866,7 @@ fn select_seeded_bearer(
 /// A seeded token whose `exp` falls within this many seconds of now is
 /// treated as already expired: it would lapse in flight, or within the
 /// publish's own retry horizon.
-pub(crate) const EXPIRY_SKEW_SECS: i64 = 60;
+const EXPIRY_SKEW_SECS: i64 = 60;
 
 /// Trim a seeded token and accept it only if it is shaped like a JWT and
 /// not expired, as of the current clock. See [`usable_token_at`].
@@ -808,7 +894,7 @@ fn usable_token(raw: Option<&str>, source: &str) -> Option<String> {
 /// shape-valid and coord decides.
 ///
 /// Logs carry the source NAME only, never the token.
-pub(crate) fn usable_token_at(raw: Option<&str>, source: &str, now: i64) -> Option<String> {
+fn usable_token_at(raw: Option<&str>, source: &str, now: i64) -> Option<String> {
     let token = raw?.trim();
     if token.is_empty() {
         return None;
@@ -875,7 +961,7 @@ fn note_expired_source(source: &str, note: &str) {
 ///
 /// `None` when the payload segment is not base64url, not JSON, or carries
 /// no numeric `exp` — all of which the caller treats as "no readable exp".
-pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
+fn jwt_exp(token: &str) -> Option<i64> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64url_decode(payload)?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -2459,14 +2545,6 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), inv, eval)
     }
 
-    /// The bearer cache is process-global, so its tests run one at a time and
-    /// start from an empty cache.
-    static BEARER_CACHE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    fn clear_bearer_cache() {
-        *BEARER_CACHE.lock().unwrap() = None;
-    }
-
     /// A minted token with a live `exp` is reused: two lookups, one mint.
     /// Sources that read no identity never touch the cache, and a cleartext
     /// remote base never gets the cached token.
@@ -2508,11 +2586,54 @@ mod tests {
 
         // Past the token's exp less the skew, the cache asks again.
         let later = chrono::Utc::now().timestamp() + 3600 - EXPIRY_SKEW_SECS;
-        let _ = resolve_device_bearer_cached_at("https://coord.example.com", &sources, later).await;
+        let _ =
+            resolve_device_bearer_cached_at("https://coord.example.com", &sources, later, false)
+                .await;
         assert_eq!(
             *inv.lock().unwrap(),
             2,
             "a token near its exp is not served from the cache"
+        );
+        clear_bearer_cache();
+    }
+
+    /// The refreshed lookup skips a cached hit (the 401 path), stores what it
+    /// found, and fixed seeded rungs win over the mint in cascade order.
+    #[tokio::test]
+    async fn the_refreshed_lookup_bypasses_the_cache_and_seeded_rungs_lead() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let token = jwt_with(serde_json::json!({"exp": chrono::Utc::now().timestamp() + 3600}));
+        let (mint, inv, _eval) =
+            spawn_runner_mock(200, serde_json::json!({"success": true, "data": token})).await;
+        let sources = DeviceSources::fixture(&mint);
+        let base = "https://coord.example.com";
+        let _ = resolve_device_bearer_cached_for(base, &sources).await;
+        let (got, _) = resolve_device_bearer_refreshed_for(base, &sources).await;
+        assert_eq!(got.as_deref(), Some(token.as_str()));
+        assert_eq!(
+            *inv.lock().unwrap(),
+            2,
+            "the refresh asked the runner again"
+        );
+        let _ = resolve_device_bearer_cached_for(base, &sources).await;
+        assert_eq!(*inv.lock().unwrap(), 2, "and stored what it found");
+
+        let seeded = jwt_with(serde_json::json!({"exp": chrono::Utc::now().timestamp() + 7200}));
+        let fixed = DeviceSources {
+            seeded: Seeded::Fixed {
+                env: None,
+                file: Some(seeded.clone()),
+            },
+            ..DeviceSources::fixture(&mint)
+        };
+        let (got, source) = resolve_device_bearer_for(base, &fixed).await;
+        assert_eq!(got.as_deref(), Some(seeded.as_str()));
+        assert_eq!(source, SOURCE_FILE);
+        assert_eq!(
+            *inv.lock().unwrap(),
+            2,
+            "a seeded rung short-circuits the mint"
         );
         clear_bearer_cache();
     }
@@ -2529,7 +2650,8 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         for at in [now, now + NEGATIVE_BEARER_CACHE_SECS - 1] {
             let (got, source) =
-                resolve_device_bearer_cached_at("https://coord.example.com", &sources, at).await;
+                resolve_device_bearer_cached_at("https://coord.example.com", &sources, at, false)
+                    .await;
             assert!(got.is_none());
             assert_eq!(source, SOURCE_NONE);
         }
@@ -2538,6 +2660,7 @@ mod tests {
             "https://coord.example.com",
             &sources,
             now + NEGATIVE_BEARER_CACHE_SECS,
+            false,
         )
         .await;
         assert_eq!(
@@ -2556,7 +2679,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            mint_device_jwt_at(&base).await.as_deref(),
+            mint_device_jwt_at(&base, None).await.as_deref(),
             Some("inv.minted.token")
         );
         assert_eq!(*inv.lock().unwrap(), 1);
@@ -2569,7 +2692,7 @@ mod tests {
             let (base, inv, eval) =
                 spawn_runner_mock(status, serde_json::json!({"error": "unknown command"})).await;
             assert_eq!(
-                mint_device_jwt_at(&base).await.as_deref(),
+                mint_device_jwt_at(&base, None).await.as_deref(),
                 Some(EVALUATE_TOKEN),
                 "status {status}"
             );
@@ -2585,7 +2708,7 @@ mod tests {
         let expired = jwt_with(serde_json::json!({"exp": 1_000}));
         let (base, _inv, eval) =
             spawn_runner_mock(200, serde_json::json!({"success": true, "data": expired})).await;
-        assert_eq!(mint_device_jwt_at(&base).await, None);
+        assert_eq!(mint_device_jwt_at(&base, None).await, None);
         assert_eq!(*eval.lock().unwrap(), 0);
     }
 
@@ -2595,7 +2718,7 @@ mod tests {
     async fn mint_invoke_null_is_no_bearer_and_no_evaluate() {
         let (base, _inv, eval) =
             spawn_runner_mock(200, serde_json::json!({"success": true, "data": null})).await;
-        assert_eq!(mint_device_jwt_at(&base).await, None);
+        assert_eq!(mint_device_jwt_at(&base, None).await, None);
         assert_eq!(*eval.lock().unwrap(), 0);
     }
 
@@ -2607,10 +2730,14 @@ mod tests {
             (409, serde_json::json!({"error": "tenant_required"})),
         ] {
             let (base, _inv, eval) = spawn_runner_mock(status, body).await;
-            assert_eq!(mint_device_jwt_at(&base).await, None, "status {status}");
+            assert_eq!(
+                mint_device_jwt_at(&base, None).await,
+                None,
+                "status {status}"
+            );
             assert_eq!(*eval.lock().unwrap(), 0, "status {status}");
         }
-        assert_eq!(mint_device_jwt_at(&dead_base().await).await, None);
+        assert_eq!(mint_device_jwt_at(&dead_base().await, None).await, None);
     }
 
     #[test]
@@ -2645,12 +2772,16 @@ mod tests {
             AmbientCoord::Ignore,
         ] {
             let sources = DeviceSources::for_access(&access);
-            assert!(!sources.read_seeded, "{access:?} reads the seeded rungs");
+            assert_eq!(
+                sources.seeded,
+                Seeded::Skip,
+                "{access:?} reads the seeded rungs"
+            );
             assert_eq!(sources.mint_base, None, "{access:?} mints");
             assert!((sources.machine)().is_none(), "{access:?} has an identity");
         }
         let read = DeviceSources::for_access(&AmbientCoord::Read);
-        assert!(read.read_seeded);
+        assert_eq!(read.seeded, Seeded::Ambient);
         assert_eq!(
             read.mint_base.as_deref(),
             Some(format!("http://127.0.0.1:{}", crate::config::RUNNER_API_PORT).as_str())

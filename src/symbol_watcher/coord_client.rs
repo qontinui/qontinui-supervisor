@@ -82,209 +82,122 @@ pub trait CoordTransport: Send + Sync {
     async fn release(&self, req: ClaimRequestWire) -> ReleaseOutcome;
 }
 
-/// How long the local runner's loopback mint may take. A wedged runner must
-/// not stall the watcher loop; a credential we cannot get in this long is a
-/// credential we do not have for this request.
-const RUNNER_MINT_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long a failed bearer lookup is remembered before the cascade (a runner
-/// mint included) is paid again. A 401 bypasses it.
-const NEGATIVE_BEARER_CACHE_SECS: i64 = 60;
-
-/// Path of the runner's in-process command door for the device-token probe.
-const RUNNER_MINT_PATH: &str = "/ui-bridge/invoke/get_coord_device_token";
-
-/// Source label for the env rung (the token itself is never logged).
-const SOURCE_ENV: &str = crate::fleet::DEVICE_JWT_ENV;
-/// Source label for the runner loopback mint.
-const SOURCE_RUNNER: &str = "runner loopback mint";
-/// Source label for the file rung.
-const SOURCE_FILE: &str = crate::fleet::SOURCE_FILE;
-
-type StringReader = Box<dyn Fn() -> Option<String> + Send + Sync>;
-
-/// Where [`HttpTransport`] looks for the coord device JWT it presents on
-/// claim writes, in this order:
-///
-/// 1. `$COORD_DEVICE_JWT` (`env_token`);
-/// 2. the local runner's loopback mint — `POST
-///    http://127.0.0.1:${QONTINUI_RUNNER_PORT:-9876}/ui-bridge/invoke/get_coord_device_token`
-///    with `{"args":{}}`, or `{"args":{"tenantId":"<t>"}}` when
-///    `$QONTINUI_TENANT_ID` is set (`runner_mint_url`, `tenant_id`). The runner
-///    answers `{"success":true,"data":"<jwt>"}`, or `data: null` when it holds
-///    no token;
-/// 3. `~/.qontinui/coord-device-jwt` (`file_path`), only while its `exp` is in
-///    the future. Nothing refreshes that file, so it is the last rung.
-///
-/// Every rung is shape-checked and an expired token is skipped for the next
-/// rung (validity, not presence). Fields are injectable so the order is
-/// testable without touching the process environment or the operator's home.
-pub struct BearerSources {
-    env_token: StringReader,
-    tenant_id: StringReader,
-    runner_mint_url: Option<String>,
-    file_path: Option<std::path::PathBuf>,
-}
-
-impl BearerSources {
-    /// This box: the process env, the local runner, and the operator's file.
-    pub fn ambient() -> Self {
-        let port = std::env::var("QONTINUI_RUNNER_PORT")
-            .ok()
-            .and_then(|p| p.trim().parse::<u16>().ok())
-            .unwrap_or(crate::config::RUNNER_API_PORT);
-        Self {
-            env_token: Box::new(|| std::env::var(crate::fleet::DEVICE_JWT_ENV).ok()),
-            tenant_id: Box::new(|| {
-                std::env::var("QONTINUI_TENANT_ID")
-                    .ok()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-            }),
-            runner_mint_url: Some(format!(
-                "{}{RUNNER_MINT_PATH}",
-                crate::loopback::runner_loopback_base(port)
-            )),
-            file_path: crate::fleet::device_jwt_file_path(),
-        }
-    }
-
-    /// Resolve a bearer as of `now`, returning it with its source label.
-    async fn resolve(&self, now: i64) -> Option<(String, &'static str)> {
-        if let Some(t) =
-            crate::fleet::usable_token_at((self.env_token)().as_deref(), SOURCE_ENV, now)
-        {
-            return Some((t, SOURCE_ENV));
-        }
-        if let Some(url) = self.runner_mint_url.as_deref() {
-            if let Some(t) = self.mint(url, now).await {
-                return Some((t, SOURCE_RUNNER));
-            }
-        }
-        let file = match self.file_path.as_deref() {
-            Some(p) => tokio::fs::read_to_string(p).await.ok(),
-            None => None,
-        };
-        crate::fleet::usable_token_at(file.as_deref(), SOURCE_FILE, now).map(|t| (t, SOURCE_FILE))
-    }
-
-    /// One POST to the runner's loopback mint; `None` on every failure.
-    async fn mint(&self, url: &str, now: i64) -> Option<String> {
-        let client = reqwest::Client::builder()
-            .timeout(RUNNER_MINT_TIMEOUT)
-            // A loopback call must never be routed at an env-configured proxy.
-            .no_proxy()
-            .build()
-            .ok()?;
-        let body = match (self.tenant_id)() {
-            Some(t) => serde_json::json!({ "args": { "tenantId": t } }),
-            None => serde_json::json!({ "args": {} }),
-        };
-        let resp = client.post(url).json(&body).send().await.ok()?;
-        if !resp.status().is_success() {
-            debug!(
-                "symbol_watcher: runner mint answered HTTP {} — no minted device JWT",
-                resp.status()
-            );
-            return None;
-        }
-        let value: JsonValue = resp.json().await.ok()?;
-        crate::fleet::parse_invoked_token(&value, now)
-    }
-}
-
-/// What the transport last learned about its bearer.
-enum CachedBearer {
-    Hit(String),
-    /// No usable token resolved; do not ask again before this unix time.
-    Miss(i64),
-}
+/// How long a token coord refused 401 is withheld from later writes (sent
+/// anonymously instead) when re-resolving produced the same token again.
+const REJECTED_BEARER_SECS: i64 = 60;
 
 /// Real HTTP implementation. Constructed once per daemon and shared
 /// across all per-file claim emitters.
 ///
-/// Every claim write presents `Authorization: Bearer <device JWT>` resolved
-/// from [`BearerSources`] (no header when none resolves, or when the coord base
-/// is neither https nor loopback). The token is cached until it is within the
-/// expiry skew of its `exp`, re-resolved once on a 401, and never logged.
+/// Every claim write presents `Authorization: Bearer <device JWT>` resolved by
+/// fleet's shared device-bearer cascade
+/// ([`crate::fleet::resolve_device_bearer_cached_for`]): `$COORD_DEVICE_JWT`,
+/// then `~/.qontinui/coord-device-jwt`, each only while unexpired, then a mint
+/// from the PRIMARY runner's UI Bridge naming `$QONTINUI_TENANT_ID` when set.
+/// That cascade carries the transport guard (no header to a cleartext
+/// non-loopback base), the token cache and the negative cache. A 401 on a
+/// credentialed write re-resolves once, bypassing the cache, and retries only
+/// with a DIFFERENT token; a token refused and re-resolved unchanged is
+/// withheld for [`REJECTED_BEARER_SECS`]. The token is never logged and the
+/// header value is marked sensitive.
 pub struct HttpTransport {
     base_url: String,
     client: reqwest::Client,
-    sources: BearerSources,
-    cache: tokio::sync::Mutex<Option<CachedBearer>>,
+    sources: crate::fleet::DeviceSources,
+    /// A token coord refused that re-resolving handed back, and until when
+    /// (unix secs) it is withheld.
+    rejected: std::sync::Mutex<Option<(String, i64)>>,
 }
 
 impl HttpTransport {
     pub fn new(base_url: String) -> anyhow::Result<Self> {
-        Self::with_sources(base_url, BearerSources::ambient())
+        // The symbol watcher is a CLI subcommand outside the supervisor
+        // config's `AmbientCoord` switch (its base comes from its own
+        // variable), and its transport is built only once `machine.json`
+        // resolved — so it reads this box's credential.
+        Self::with_sources(
+            base_url,
+            crate::fleet::DeviceSources::for_access(&crate::config::AmbientCoord::Read),
+        )
     }
 
     /// [`HttpTransport::new`] with explicit bearer sources (tests).
-    pub fn with_sources(base_url: String, sources: BearerSources) -> anyhow::Result<Self> {
+    pub(crate) fn with_sources(
+        base_url: String,
+        sources: crate::fleet::DeviceSources,
+    ) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
         Ok(Self {
             base_url,
             client,
             sources,
-            cache: tokio::sync::Mutex::new(None),
+            rejected: std::sync::Mutex::new(None),
         })
     }
 
-    /// The bearer to present, from the cache unless `force` (a 401) or the
-    /// cached entry is stale.
-    async fn bearer(&self, force: bool) -> Option<String> {
-        if !crate::fleet::transport_may_carry_bearer(&self.base_url) {
-            return None;
-        }
-        let now = chrono::Utc::now().timestamp();
-        let mut cache = self.cache.lock().await;
-        if !force {
-            match cache.as_ref() {
-                Some(CachedBearer::Hit(t))
-                    if crate::fleet::jwt_exp(t)
-                        .is_some_and(|exp| exp > now + crate::fleet::EXPIRY_SKEW_SECS) =>
-                {
-                    return Some(t.clone());
-                }
-                Some(CachedBearer::Miss(until)) if now < *until => return None,
-                _ => {}
-            }
-        }
-        match self.sources.resolve(now).await {
-            Some((token, source)) => {
-                debug!("symbol_watcher: presenting coord device JWT (source: {source})");
-                // A token with no readable `exp` is used, but not cached.
-                *cache = crate::fleet::jwt_exp(&token)
-                    .is_some()
-                    .then(|| CachedBearer::Hit(token.clone()));
-                Some(token)
-            }
-            None => {
-                debug!("symbol_watcher: no usable coord device JWT — claim write is anonymous");
-                *cache = Some(CachedBearer::Miss(now + NEGATIVE_BEARER_CACHE_SECS));
-                None
-            }
+    /// Whether `token` is the one coord refused and re-resolving returned.
+    fn is_rejected(&self, token: &str, now: i64) -> bool {
+        self.rejected
+            .lock()
+            .map(|g| matches!(g.as_ref(), Some((t, until)) if t == token && now < *until))
+            .unwrap_or(false)
+    }
+
+    fn note_rejected(&self, token: String, now: i64) {
+        if let Ok(mut g) = self.rejected.lock() {
+            *g = Some((token, now + REJECTED_BEARER_SECS));
         }
     }
 
-    /// POST `req` to `url` with the resolved bearer; on a 401, re-resolve
-    /// once and retry when that yields a different credential.
+    /// The bearer to present now, or `None` (anonymous write).
+    async fn bearer(&self) -> Option<String> {
+        let (token, source) =
+            crate::fleet::resolve_device_bearer_cached_for(&self.base_url, &self.sources).await;
+        let token = token?;
+        if self.is_rejected(&token, chrono::Utc::now().timestamp()) {
+            debug!(
+                "symbol_watcher: withholding the coord device JWT coord just refused \
+                 (source: {source}) — claim write is anonymous"
+            );
+            return None;
+        }
+        debug!("symbol_watcher: presenting coord device JWT (source: {source})");
+        Some(token)
+    }
+
+    /// POST `req` to `url` with the resolved bearer. On a 401 to a
+    /// credentialed write, re-resolve once (bypassing the cache) and retry
+    /// when that yields a different token; an anonymous 401 is final.
     async fn post_claim(
         &self,
         url: &str,
         req: &ClaimRequestWire,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        let sent = self.bearer(false).await;
+        let sent = self.bearer().await;
         let resp = self.send_once(url, req, sent.as_deref()).await?;
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
-        let fresh = self.bearer(true).await;
-        if fresh.is_none() || fresh == sent {
+        let Some(sent) = sent else {
             return Ok(resp);
+        };
+        let (fresh, _source) =
+            crate::fleet::resolve_device_bearer_refreshed_for(&self.base_url, &self.sources).await;
+        let now = chrono::Utc::now().timestamp();
+        match fresh {
+            Some(fresh) if fresh != sent => {
+                debug!("symbol_watcher: coord answered 401 — retrying once with a re-resolved JWT");
+                let retried = self.send_once(url, req, Some(&fresh)).await?;
+                if retried.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    self.note_rejected(fresh, now);
+                }
+                Ok(retried)
+            }
+            _ => {
+                self.note_rejected(sent, now);
+                Ok(resp)
+            }
         }
-        debug!("symbol_watcher: coord answered 401 — retrying once with a re-resolved JWT");
-        self.send_once(url, req, fresh.as_deref()).await
     }
 
     async fn send_once(
@@ -295,7 +208,15 @@ impl HttpTransport {
     ) -> Result<reqwest::Response, reqwest::Error> {
         let mut rb = self.client.post(url).json(req);
         if let Some(token) = bearer {
-            rb = rb.header("Authorization", format!("Bearer {token}"));
+            // The cascade shape-checks every token to base64url segments, so
+            // this cannot fail on a token it returned; an invalid value is
+            // dropped (anonymous) rather than failing the write.
+            if let Ok(mut value) =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                value.set_sensitive(true);
+                rb = rb.header(reqwest::header::AUTHORIZATION, value);
+            }
         }
         rb.send().await
     }
@@ -566,8 +487,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Device-JWT bearer: source order, expiry, and the 401 re-resolve.
+    // Device-JWT bearer: fleet's cascade order, caches, and the 401 path.
+    // These reach fleet's process-global bearer cache, so each holds
+    // `fleet::BEARER_CACHE_TESTS` and starts from an empty cache.
     // -----------------------------------------------------------------------
+
+    use crate::fleet::{clear_bearer_cache, DeviceSources, Seeded, BEARER_CACHE_TESTS};
 
     fn b64url(bytes: &[u8]) -> String {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -601,14 +526,19 @@ mod tests {
         jwt(sub, chrono::Utc::now().timestamp() + 3600)
     }
 
+    fn expired(sub: &str) -> String {
+        jwt(sub, chrono::Utc::now().timestamp() - 3600)
+    }
+
     /// Port 1 on the loopback: nothing listens, the connect is refused.
-    const UNREACHABLE_MINT: &str = "http://127.0.0.1:1/ui-bridge/invoke/get_coord_device_token";
+    const UNREACHABLE_RUNNER: &str = "http://127.0.0.1:1";
 
     type Seen = Arc<Mutex<Vec<Option<String>>>>;
 
     /// A stub coord recording each acquire's Authorization header. It answers
-    /// 401 to the first `fail_first` requests, then `claimed`.
-    async fn stub_coord(fail_first: usize) -> (String, Seen) {
+    /// 401 when `refuse(n, header)` says so for the n-th request (1-based),
+    /// else `claimed`.
+    async fn stub_coord(refuse: fn(usize, Option<&str>) -> bool) -> (String, Seen) {
         let seen: Seen = Arc::default();
         let s = seen.clone();
         let app = axum::Router::new().route(
@@ -621,10 +551,10 @@ mod tests {
                         .map(|v| v.to_str().unwrap().to_string());
                     let n = {
                         let mut g = s.lock().unwrap();
-                        g.push(auth);
+                        g.push(auth.clone());
                         g.len()
                     };
-                    if n <= fail_first {
+                    if refuse(n, auth.as_deref()) {
                         return (
                             axum::http::StatusCode::UNAUTHORIZED,
                             axum::Json(serde_json::json!({"error": "unauthorized"})),
@@ -644,13 +574,14 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), seen)
     }
 
-    /// A stub runner mint answering `tokens[i]` to its i-th call (the last
-    /// one repeated), recording each request body.
-    async fn stub_mint(tokens: Vec<String>) -> (String, Arc<Mutex<Vec<JsonValue>>>) {
+    /// A stub runner whose invoke mint answers `tokens[i]` to its i-th call
+    /// (the last repeated; `None` is the runner's unpaired `null`), recording
+    /// each request body. Returns the runner BASE.
+    async fn stub_runner(tokens: Vec<Option<String>>) -> (String, Arc<Mutex<Vec<JsonValue>>>) {
         let bodies: Arc<Mutex<Vec<JsonValue>>> = Arc::default();
         let b = bodies.clone();
         let app = axum::Router::new().route(
-            RUNNER_MINT_PATH,
+            "/ui-bridge/invoke/get_coord_device_token",
             axum::routing::post(move |axum::Json(body): axum::Json<JsonValue>| {
                 let b = b.clone();
                 let tokens = tokens.clone();
@@ -669,37 +600,27 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://127.0.0.1:{port}{RUNNER_MINT_PATH}"), bodies)
+        (format!("http://127.0.0.1:{port}"), bodies)
     }
 
-    /// Sources that resolve nothing — so the parse tests neither read the
+    /// Sources that resolve nothing, so the parse tests neither read the
     /// operator's env/file nor ask the box's real runner.
-    fn no_sources() -> BearerSources {
-        BearerSources {
-            env_token: Box::new(|| None),
-            tenant_id: Box::new(|| None),
-            runner_mint_url: None,
-            file_path: None,
+    fn no_sources() -> DeviceSources {
+        DeviceSources::for_access(&crate::config::AmbientCoord::Ignore)
+    }
+
+    fn sources(env: Option<String>, file: Option<String>, runner: &str) -> DeviceSources {
+        DeviceSources {
+            seeded: Seeded::Fixed { env, file },
+            ..DeviceSources::fixture(runner)
         }
     }
 
-    fn sources(
-        env: Option<String>,
-        tenant: Option<&str>,
-        mint_url: &str,
-        file: Option<&std::path::Path>,
-    ) -> BearerSources {
-        let tenant = tenant.map(str::to_string);
-        BearerSources {
-            env_token: Box::new(move || env.clone()),
-            tenant_id: Box::new(move || tenant.clone()),
-            runner_mint_url: Some(mint_url.to_string()),
-            file_path: file.map(std::path::Path::to_path_buf),
-        }
+    fn transport(base: &str, src: DeviceSources) -> HttpTransport {
+        HttpTransport::with_sources(base.to_string(), src).unwrap()
     }
 
-    async fn acquire_once(base: &str, src: BearerSources) -> AcquireOutcome {
-        let t = HttpTransport::with_sources(base.to_string(), src).unwrap();
+    async fn write(t: &HttpTransport) -> AcquireOutcome {
         t.acquire(ClaimRequestWire::for_symbol("m", "r", JsonValue::Null))
             .await
     }
@@ -708,118 +629,206 @@ mod tests {
         Some(format!("Bearer {t}"))
     }
 
+    fn never(_: usize, _: Option<&str>) -> bool {
+        false
+    }
+
     #[tokio::test]
-    async fn bearer_comes_from_env_then_runner_mint_then_file_in_that_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("coord-device-jwt");
-        let (env_t, mint_t, file_t) = (live("env"), live("mint"), live("file"));
-        std::fs::write(&file, format!("{file_t}\n")).unwrap();
+    async fn bearer_comes_from_env_then_file_then_runner_mint() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        let (env_t, file_t, mint_t) = (live("env"), live("file"), live("mint"));
 
         // 1. All three present: the env token wins, the runner is not asked.
-        let (base, seen) = stub_coord(0).await;
-        let (mint_url, mint_bodies) = stub_mint(vec![mint_t.clone()]).await;
-        let out = acquire_once(
+        clear_bearer_cache();
+        let (base, seen) = stub_coord(never).await;
+        let (runner, bodies) = stub_runner(vec![Some(mint_t.clone())]).await;
+        let t = transport(
             &base,
-            sources(Some(env_t.clone()), None, &mint_url, Some(&file)),
-        )
-        .await;
-        assert_eq!(out, AcquireOutcome::Claimed);
+            sources(Some(env_t.clone()), Some(file_t.clone()), &runner),
+        );
+        assert_eq!(write(&t).await, AcquireOutcome::Claimed);
         assert_eq!(*seen.lock().unwrap(), vec![bearer(&env_t)]);
         assert!(
-            mint_bodies.lock().unwrap().is_empty(),
-            "env rung must short-circuit the mint"
+            bodies.lock().unwrap().is_empty(),
+            "env must short-circuit the mint"
         );
 
-        // 2. No env: the runner mint wins over a live file token, and the
-        //    declared tenant rides inside `args`.
-        let (base, seen) = stub_coord(0).await;
-        let (mint_url, mint_bodies) = stub_mint(vec![mint_t.clone()]).await;
-        let out = acquire_once(&base, sources(None, Some("t-1"), &mint_url, Some(&file))).await;
-        assert_eq!(out, AcquireOutcome::Claimed);
+        // 2. Expired env: the live file token, still no mint.
+        clear_bearer_cache();
+        let (base, seen) = stub_coord(never).await;
+        let (runner, bodies) = stub_runner(vec![Some(mint_t.clone())]).await;
+        let t = transport(
+            &base,
+            sources(Some(expired("env")), Some(file_t.clone()), &runner),
+        );
+        write(&t).await;
+        assert_eq!(*seen.lock().unwrap(), vec![bearer(&file_t)]);
+        assert!(bodies.lock().unwrap().is_empty());
+
+        // 3. Both seeded rungs expired: the runner mint, default slot `{}`.
+        clear_bearer_cache();
+        let (base, seen) = stub_coord(never).await;
+        let (runner, bodies) = stub_runner(vec![Some(mint_t.clone())]).await;
+        let t = transport(
+            &base,
+            sources(Some(expired("env")), Some(expired("file")), &runner),
+        );
+        write(&t).await;
         assert_eq!(*seen.lock().unwrap(), vec![bearer(&mint_t)]);
+        assert_eq!(*bodies.lock().unwrap(), vec![serde_json::json!({})]);
+
+        // 4. A declared tenant rides inside `args`.
+        clear_bearer_cache();
+        let (base, _seen) = stub_coord(never).await;
+        let (runner, bodies) = stub_runner(vec![Some(mint_t.clone())]).await;
+        let mut src = sources(None, None, &runner);
+        src.tenant_id = Some("t-1".to_string());
+        write(&transport(&base, src)).await;
         assert_eq!(
-            *mint_bodies.lock().unwrap(),
+            *bodies.lock().unwrap(),
             vec![serde_json::json!({"args": {"tenantId": "t-1"}})]
         );
-
-        // 2b. No tenant declared: the mint body is `{"args":{}}`.
-        let (base, _seen) = stub_coord(0).await;
-        let (mint_url, mint_bodies) = stub_mint(vec![mint_t.clone()]).await;
-        acquire_once(&base, sources(None, None, &mint_url, None)).await;
-        assert_eq!(
-            *mint_bodies.lock().unwrap(),
-            vec![serde_json::json!({"args": {}})]
-        );
-
-        // 3. No env, runner unreachable: the live file token is used.
-        let (base, seen) = stub_coord(0).await;
-        let out = acquire_once(&base, sources(None, None, UNREACHABLE_MINT, Some(&file))).await;
-        assert_eq!(out, AcquireOutcome::Claimed);
-        assert_eq!(*seen.lock().unwrap(), vec![bearer(&file_t)]);
+        clear_bearer_cache();
     }
 
     #[tokio::test]
     async fn no_bearer_when_the_file_token_is_expired_and_the_runner_is_unreachable() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("coord-device-jwt");
-        let expired = jwt("file", chrono::Utc::now().timestamp() - 3600);
-        std::fs::write(&file, &expired).unwrap();
-
-        let (base, seen) = stub_coord(0).await;
-        // An expired env token is skipped too (validity, not presence).
-        let out = acquire_once(
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let (base, seen) = stub_coord(never).await;
+        let t = transport(
             &base,
-            sources(Some(expired.clone()), None, UNREACHABLE_MINT, Some(&file)),
-        )
-        .await;
-        assert_eq!(out, AcquireOutcome::Claimed);
+            sources(None, Some(expired("file")), UNREACHABLE_RUNNER),
+        );
+        assert_eq!(write(&t).await, AcquireOutcome::Claimed);
         assert_eq!(*seen.lock().unwrap(), vec![None]);
+        clear_bearer_cache();
     }
 
     #[tokio::test]
-    async fn a_401_re_resolves_the_bearer_and_retries_once() {
-        let (a, b) = (live("first"), live("second"));
-        let (base, seen) = stub_coord(1).await;
-        let (mint_url, _bodies) = stub_mint(vec![a.clone(), b.clone()]).await;
-        let out = acquire_once(&base, sources(None, None, &mint_url, None)).await;
-        assert_eq!(out, AcquireOutcome::Claimed);
-        assert_eq!(*seen.lock().unwrap(), vec![bearer(&a), bearer(&b)]);
-    }
-
-    #[tokio::test]
-    async fn a_401_with_no_new_credential_is_not_retried() {
-        let a = live("only");
-        let (base, seen) = stub_coord(5).await;
-        let (mint_url, _bodies) = stub_mint(vec![a.clone()]).await;
-        let out = acquire_once(&base, sources(None, None, &mint_url, None)).await;
-        assert!(matches!(out, AcquireOutcome::Error(_)), "{out:?}");
-        assert_eq!(*seen.lock().unwrap(), vec![bearer(&a)]);
-    }
-
-    #[tokio::test]
-    async fn a_cached_bearer_is_reused_across_writes() {
-        let (base, seen) = stub_coord(0).await;
-        let (mint_url, bodies) = stub_mint(vec![live("cached")]).await;
-        let t = HttpTransport::with_sources(base, sources(None, None, &mint_url, None)).unwrap();
+    async fn a_miss_is_cached_so_the_mint_is_asked_once_per_window() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let (base, seen) = stub_coord(never).await;
+        let (runner, bodies) = stub_runner(vec![None]).await;
+        let t = transport(&base, sources(None, None, &runner));
         for _ in 0..3 {
-            t.acquire(ClaimRequestWire::for_symbol("m", "r", JsonValue::Null))
-                .await;
+            write(&t).await;
         }
-        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(*seen.lock().unwrap(), vec![None, None, None]);
+        assert_eq!(bodies.lock().unwrap().len(), 1, "the miss is remembered");
+        clear_bearer_cache();
+    }
+
+    #[tokio::test]
+    async fn a_cached_hit_is_reused_across_writes() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let a = live("cached");
+        let (base, seen) = stub_coord(never).await;
+        let (runner, bodies) = stub_runner(vec![Some(a.clone())]).await;
+        let t = transport(&base, sources(None, None, &runner));
+        for _ in 0..3 {
+            write(&t).await;
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![bearer(&a); 3]);
+        assert_eq!(bodies.lock().unwrap().len(), 1, "the mint is asked once");
+        clear_bearer_cache();
+    }
+
+    #[tokio::test]
+    async fn a_401_after_a_cached_hit_re_resolves_and_retries_with_the_new_token() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let (a, b) = (live("first"), live("second"));
+        // Write 1 succeeds with A (cached); write 2's A is refused once.
+        let (base, seen) = stub_coord(|n, _| n == 2).await;
+        let (runner, bodies) = stub_runner(vec![Some(a.clone()), Some(b.clone())]).await;
+        let t = transport(&base, sources(None, None, &runner));
+        assert_eq!(write(&t).await, AcquireOutcome::Claimed);
+        assert_eq!(write(&t).await, AcquireOutcome::Claimed);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![bearer(&a), bearer(&a), bearer(&b)]
+        );
         assert_eq!(
             bodies.lock().unwrap().len(),
-            1,
-            "the mint must be asked once"
+            2,
+            "one mint, one forced re-mint"
         );
+        // The re-resolved token is now the cached one.
+        write(&t).await;
+        assert_eq!(seen.lock().unwrap().last().cloned().flatten(), bearer(&b));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        clear_bearer_cache();
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_that_re_resolves_unchanged_is_not_retried_and_then_withheld() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let a = live("refused");
+        // Coord refuses any credentialed write, accepts anonymous ones.
+        let (base, seen) = stub_coord(|_, auth| auth.is_some()).await;
+        let (runner, bodies) = stub_runner(vec![Some(a.clone())]).await;
+        let t = transport(&base, sources(None, None, &runner));
+        let first = write(&t).await;
+        assert!(matches!(first, AcquireOutcome::Error(_)), "{first:?}");
+        for _ in 0..2 {
+            assert_eq!(write(&t).await, AcquireOutcome::Claimed);
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![bearer(&a), None, None]);
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            2,
+            "the refusal re-resolves once, not on every write"
+        );
+        clear_bearer_cache();
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_401_does_not_force_a_re_resolve() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let (base, seen) = stub_coord(|_, _| true).await;
+        let (runner, bodies) = stub_runner(vec![None]).await;
+        let t = transport(&base, sources(None, None, &runner));
+        assert!(matches!(write(&t).await, AcquireOutcome::Error(_)));
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+        assert_eq!(bodies.lock().unwrap().len(), 1, "no forced re-mint");
+        clear_bearer_cache();
+    }
+
+    #[tokio::test]
+    async fn the_token_never_appears_in_an_error_outcome() {
+        let _serial = BEARER_CACHE_TESTS.lock().await;
+        clear_bearer_cache();
+        let a = live("secret");
+        let (base, _seen) = stub_coord(|_, _| true).await;
+        let (runner, _bodies) = stub_runner(vec![Some(a.clone())]).await;
+        let t = transport(&base, sources(None, None, &runner));
+        match write(&t).await {
+            AcquireOutcome::Error(e) => assert!(!e.contains(&a), "token leaked: {e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        // A transport error (coord unreachable) does not carry it either.
+        let t = transport(
+            "http://127.0.0.1:1",
+            sources(Some(a.clone()), None, &runner),
+        );
+        match write(&t).await {
+            AcquireOutcome::Error(e) => assert!(!e.contains(&a), "token leaked: {e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        clear_bearer_cache();
     }
 
     #[tokio::test]
     async fn no_bearer_toward_a_cleartext_non_loopback_coord() {
-        let t = HttpTransport::with_sources(
-            "http://coord.example.invalid".to_string(),
-            sources(Some(live("env")), None, UNREACHABLE_MINT, None),
-        )
-        .unwrap();
-        assert_eq!(t.bearer(false).await, None);
+        let t = transport(
+            "http://coord.example.invalid",
+            sources(Some(live("env")), None, UNREACHABLE_RUNNER),
+        );
+        assert_eq!(t.bearer().await, None);
     }
 }
