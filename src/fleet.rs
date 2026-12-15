@@ -227,7 +227,7 @@ fn build_budget_payload(
 /// Env var carrying a coord device JWT, checked first. This is the
 /// fleet-wide convention (`/coord-revive`, `render-memory-cache.ps1`,
 /// `qontinui-runner`'s own tooling all read the same name).
-const DEVICE_JWT_ENV: &str = "COORD_DEVICE_JWT";
+pub(crate) const DEVICE_JWT_ENV: &str = "COORD_DEVICE_JWT";
 
 /// How long the UI-Bridge mint may take before we give up and publish
 /// unauthenticated. Deliberately shorter than the publish's own budget: a
@@ -238,7 +238,7 @@ const MINT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Gate so the no-credential warning is logged at most once per process.
 static MISSING_BEARER_WARNED: std::sync::Once = std::sync::Once::new();
 
-fn device_jwt_file_path() -> Option<PathBuf> {
+pub(crate) fn device_jwt_file_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".qontinui").join("coord-device-jwt"))
 }
 
@@ -481,7 +481,7 @@ async fn mint_via_page_evaluate(client: &reqwest::Client, base: &str) -> Option<
 /// runner's "unpaired" answer and
 /// yields `None` quietly; `success: false` (the command rejected — e.g. the
 /// store is unreadable) yields `None` too.
-fn parse_invoked_token(body: &serde_json::Value, now: i64) -> Option<String> {
+pub(crate) fn parse_invoked_token(body: &serde_json::Value, now: i64) -> Option<String> {
     if body.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
         warn!(
             "fleet: the runner rejected the get_coord_device_token invoke (success=false) — \
@@ -780,7 +780,7 @@ fn select_seeded_bearer(
 /// A seeded token whose `exp` falls within this many seconds of now is
 /// treated as already expired: it would lapse in flight, or within the
 /// publish's own retry horizon.
-const EXPIRY_SKEW_SECS: i64 = 60;
+pub(crate) const EXPIRY_SKEW_SECS: i64 = 60;
 
 /// Trim a seeded token and accept it only if it is shaped like a JWT and
 /// not expired, as of the current clock. See [`usable_token_at`].
@@ -808,7 +808,7 @@ fn usable_token(raw: Option<&str>, source: &str) -> Option<String> {
 /// shape-valid and coord decides.
 ///
 /// Logs carry the source NAME only, never the token.
-fn usable_token_at(raw: Option<&str>, source: &str, now: i64) -> Option<String> {
+pub(crate) fn usable_token_at(raw: Option<&str>, source: &str, now: i64) -> Option<String> {
     let token = raw?.trim();
     if token.is_empty() {
         return None;
@@ -875,7 +875,7 @@ fn note_expired_source(source: &str, note: &str) {
 ///
 /// `None` when the payload segment is not base64url, not JSON, or carries
 /// no numeric `exp` — all of which the caller treats as "no readable exp".
-fn jwt_exp(token: &str) -> Option<i64> {
+pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64url_decode(payload)?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;

@@ -2813,8 +2813,15 @@ mod tests {
                 ["load", "machine", "file"].join("_"),
                 vec![(fleet.clone(), 3), (ingest, 3)],
             ),
-            // `DeviceSources::for_access`, under `AmbientCoord::Read` only.
-            needle(format!("::{}(", ["amb", "ient"].concat()), vec![(fleet, 1)]),
+            // `DeviceSources::for_access`, under `AmbientCoord::Read` only;
+            // `symbol_watcher`'s `HttpTransport::new`, which reads this box's
+            // claim-write bearer (`BearerSources::ambient`). That subcommand is
+            // outside the switch (see its own coord-URL variable above) and
+            // builds the transport only once `machine.json` resolved.
+            needle(
+                format!("::{}(", ["amb", "ient"].concat()),
+                vec![(fleet, 1), (symbol_watcher.join("coord_client.rs"), 1)],
+            ),
         ]
     }
 
