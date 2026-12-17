@@ -2166,13 +2166,27 @@ fn temp_restart_keeps_the_instance_state() {
     for removal in [
         "remove_webview2_user_data_folder(runner_id, false)",
         "remove_runner_app_data_dirs(dirs, runner_name, false)",
-        "remove_instance_config_dir(dirs, runner_id, false)",
     ] {
         assert!(
             helper.contains(&sq(removal)),
             "reap_runner_instance_state must include {removal}"
         );
     }
+    // The id-keyed half lives in `reap_runner_id_keyed_state`, which a refused
+    // spawn-named calls alone; the full helper must still reach it.
+    assert!(
+        helper.contains(&sq("reap_runner_id_keyed_state(dirs, runner_id)")),
+        "reap_runner_instance_state must include reap_runner_id_keyed_state(dirs, runner_id)"
+    );
+    let id_keyed = body_of("pub(crate) async fn reap_runner_id_keyed_state(");
+    assert!(
+        id_keyed.contains(&sq("remove_instance_config_dir(dirs, runner_id, false)")),
+        "reap_runner_id_keyed_state must include remove_instance_config_dir(dirs, runner_id, false)"
+    );
+    assert!(
+        !id_keyed.contains("remove_runner_app_data_dirs("),
+        "reap_runner_id_keyed_state must not touch name-keyed app data"
+    );
 }
 
 /// The helper keys each removal on the right half of the identity: the

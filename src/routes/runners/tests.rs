@@ -6675,13 +6675,15 @@ fn secure_storage_recording_stub(side: &std::path::Path) -> String {
 
 /// Drive `POST /runners/spawn-named` end to end over a stub exe with a paired
 /// fake primary. The stub records what it found in its secure-storage dir
-/// into a side dir, which is returned. The empty runner tree forces the
-/// `DistMissing` refusal; the short health wait gives the stub time to record
-/// before that teardown. Also asserts the teardown reaped the instance dir.
+/// into a side dir, which is returned with the `instance-<name>` app-data
+/// trees the helper planted (a marker in each) BEFORE the spawn, as a live
+/// runner of the same name would own them. The empty runner tree forces the
+/// `DistMissing` refusal; the health wait gives the stub time to record before
+/// that teardown. Also asserts the teardown reaped the instance dir.
 #[cfg(unix)]
 async fn spawn_named_over_a_paired_primary(
     extra: serde_json::Value,
-) -> (std::path::PathBuf, TempDir) {
+) -> (std::path::PathBuf, Vec<std::path::PathBuf>, TempDir) {
     let (state, root) = state_over_an_empty_runner_tree();
     let slot_exe = state.config.runner_exe_path_for_slot(0);
     std::fs::create_dir_all(slot_exe.parent().expect("a slot debug dir")).expect("mkdir slot");
@@ -6697,11 +6699,26 @@ async fn spawn_named_over_a_paired_primary(
     std::fs::write(primary.join("paired_user.json"), r#"{"user_id":"op"}"#).expect("pair");
     std::fs::write(primary.join("auth_tokens.enc"), b"\x01tokens").expect("tokens");
 
+    // A live runner named the same: its name-keyed app-data trees.
+    let same_name_app_data = crate::process::app_data_dir_candidates(
+        &dirs,
+        &format!(
+            "instance-{}",
+            crate::process::sanitize_instance_name("paired-state")
+        ),
+    );
+    for tree in &same_name_app_data {
+        std::fs::create_dir_all(tree).expect("mkdir app-data tree");
+        std::fs::write(tree.join("marker"), b"live").expect("write marker");
+    }
+
     let mut request_body = serde_json::json!({
         "name": "paired-state",
         "rebuild": false,
         "wait": true,
-        "wait_timeout_secs": 1,
+        // Room for the stub to record before the refusal kills it, on a
+        // loaded box too: it never binds the port, so the wait runs out.
+        "wait_timeout_secs": 5,
         "allow_stale_fallback": true,
         "port": crate::test_ports::unheld_port(),
         "extra_env": {"BASH_ENV": script.display().to_string()},
@@ -6751,7 +6768,7 @@ async fn spawn_named_over_a_paired_primary(
     })
     .await;
     assert!(recorded, "the stub never recorded its secure-storage dir");
-    (side, root)
+    (side, same_name_app_data, root)
 }
 
 /// A default (Harness-identity) spawn-named copies the primary's
@@ -6760,7 +6777,7 @@ async fn spawn_named_over_a_paired_primary(
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_named_projects_the_primarys_paired_state() {
-    let (saw, _root) = spawn_named_over_a_paired_primary(serde_json::json!({})).await;
+    let (saw, _, _root) = spawn_named_over_a_paired_primary(serde_json::json!({})).await;
     let listing = std::fs::read_to_string(saw.join("listing")).unwrap_or_default();
     assert_eq!(
         std::fs::read(saw.join("paired_user.json")).ok().as_deref(),
@@ -6778,7 +6795,7 @@ async fn spawn_named_projects_the_primarys_paired_state() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_identity_spawn_named_projects_no_paired_state() {
-    let (saw, _root) =
+    let (saw, _, _root) =
         spawn_named_over_a_paired_primary(serde_json::json!({"fresh_device_identity": true})).await;
     let listing = std::fs::read_to_string(saw.join("listing")).unwrap_or_default();
     assert!(!saw.join("paired_user.json").exists(), "{listing}");
@@ -6789,8 +6806,8 @@ async fn fresh_identity_spawn_named_projects_no_paired_state() {
     );
 }
 
-/// A failed paired-state copy (a `paired_profile_id` with no snapshot) refuses
-/// the spawn with a 400 and leaves neither a registry entry nor an instance dir.
+/// A `paired_profile_id` with no snapshot refuses the spawn with a 400 and
+/// leaves no registry entry.
 #[cfg(unix)]
 #[tokio::test]
 async fn spawn_named_with_a_missing_profile_is_refused_and_leaves_nothing() {
@@ -6825,10 +6842,75 @@ async fn spawn_named_with_a_missing_profile_is_refused_and_leaves_nothing() {
             .all(|id| !id.starts_with("named-")),
         "the refused spawn left its registry entry"
     );
+}
+
+/// A refused spawn-named reaps only its OWN id-keyed state: the
+/// `instance-<name>` app-data trees of a live runner with the same name
+/// (spawn-named does not enforce unique names) survive the teardown.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_spawn_named_keeps_a_same_named_runners_app_data() {
+    let (_, trees, _root) = spawn_named_over_a_paired_primary(serde_json::json!({})).await;
+    assert!(!trees.is_empty());
+    for tree in &trees {
+        assert_eq!(
+            std::fs::read(tree.join("marker")).ok().as_deref(),
+            Some(&b"live"[..]),
+            "a refused spawn-named deleted another runner's app data at {tree:?}"
+        );
+    }
+}
+
+/// A paired-state copy that fails AFTER creating the destination (the
+/// snapshot's `auth_tokens.enc` is a directory) refuses the spawn and removes
+/// the instance dir it had created, with no registry entry left.
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_named_whose_copy_fails_leaves_no_instance_dir() {
+    let (state, _root) = state_over_an_empty_runner_tree();
+    let slot_exe = state.config.runner_exe_path_for_slot(0);
+    std::fs::create_dir_all(slot_exe.parent().expect("a slot debug dir")).expect("mkdir slot");
+    std::fs::copy("/bin/bash", &slot_exe).expect("copy bash as the stub exe");
+    let dirs = state.config.ambient_user_dirs.clone();
+    let snapshot = dirs
+        .home_dir()
+        .expect("At has a home")
+        .join(".qontinui")
+        .join("profiles")
+        .join("broken");
+    std::fs::create_dir_all(snapshot.join("auth_tokens.enc")).expect("a dir where a file goes");
+    std::fs::write(snapshot.join("paired_user.json"), r#"{"user_id":"ci"}"#).expect("pair");
+    let request: super::SpawnNamedRequest = serde_json::from_value(serde_json::json!({
+        "name": "broken-profile",
+        "rebuild": false,
+        "allow_stale_fallback": true,
+        "paired_profile_id": "broken",
+        "port": crate::test_ports::unheld_port(),
+    }))
+    .expect("a spawn-named body");
+    let resp = super::spawn_named(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::Json(request),
+    )
+    .await
+    .expect("a typed refusal");
+    let (status, body) = json_body(resp).await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["error"], "profile_apply_failed", "{body}");
+    assert!(
+        state
+            .runners
+            .read()
+            .await
+            .keys()
+            .all(|id| !id.starts_with("named-")),
+        "the refused spawn left its registry entry"
+    );
     assert_eq!(
-        named_instance_dirs(&state.config.ambient_user_dirs),
+        named_instance_dirs(&dirs),
         Vec::<String>::new(),
-        "the refused spawn left its instance dir"
+        "the refused spawn left the instance dir its copy created"
     );
 }
 

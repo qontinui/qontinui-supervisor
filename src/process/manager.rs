@@ -3418,6 +3418,19 @@ pub(crate) async fn reap_runner_instance_state(
             runner_name, e
         );
     }
+    reap_runner_id_keyed_state(dirs, runner_id).await;
+}
+
+/// The id-keyed half of [`reap_runner_instance_state`]: stop the orphaned
+/// embedded-PG cluster in the runner's instance root, then remove that root
+/// (which holds its copy of the pairing). Touches nothing keyed by the runner's
+/// NAME — the `instance-<name>` app-data trees are shared by any runner whose
+/// sanitized name collides, so a teardown that cannot prove the name is its
+/// own (a refused spawn-named) reaps only this.
+pub(crate) async fn reap_runner_id_keyed_state(
+    dirs: &crate::config::AmbientUserDirs,
+    runner_id: &str,
+) {
     if let Some(root) = InstanceRoot::for_runner(dirs, runner_id) {
         let _ = stop_orphaned_embedded_pg(runner_id, &root).await;
     }

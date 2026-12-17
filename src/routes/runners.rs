@@ -7043,13 +7043,11 @@ async fn spawn_named_inner(
         let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
         // A named runner's stop keeps its instance state, and once it leaves
         // the registry nothing reaps it — so reap it here, or every refused
-        // spawn-named strands a copy of the operator's paired state.
-        manager::reap_runner_instance_state(
-            &state.config.ambient_user_dirs,
-            &id,
-            &managed.config.name,
-        )
-        .await;
+        // spawn-named strands a copy of the operator's paired state. ID-keyed
+        // state ONLY: spawn-named does not enforce unique names, and the
+        // `instance-<name>` app-data trees may belong to a live runner whose
+        // (sanitized) name this one reuses.
+        manager::reap_runner_id_keyed_state(&state.config.ambient_user_dirs, &id).await;
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);
