@@ -6675,15 +6675,16 @@ fn secure_storage_recording_stub(side: &std::path::Path) -> String {
 
 /// Drive `POST /runners/spawn-named` end to end over a stub exe with a paired
 /// fake primary. The stub records what it found in its secure-storage dir
-/// into a side dir, which is returned with the `instance-<name>` app-data
-/// trees the helper planted (a marker in each) BEFORE the spawn, as a live
-/// runner of the same name would own them. The empty runner tree forces the
-/// `DistMissing` refusal; the health wait gives the stub time to record before
-/// that teardown. Also asserts the teardown reaped the instance dir.
+/// into a side dir, which is returned with whatever `before_spawn` returned
+/// (it runs against the state's user dirs just before the request). The empty
+/// runner tree forces the `DistMissing` refusal; the health wait gives the
+/// stub time to record before that teardown. Also asserts the teardown reaped
+/// the instance dir. The runner is named `paired-state`.
 #[cfg(unix)]
-async fn spawn_named_over_a_paired_primary(
+async fn spawn_named_over_a_paired_primary<T>(
     extra: serde_json::Value,
-) -> (std::path::PathBuf, Vec<std::path::PathBuf>, TempDir) {
+    before_spawn: impl FnOnce(&crate::config::AmbientUserDirs) -> T,
+) -> (std::path::PathBuf, T, TempDir) {
     let (state, root) = state_over_an_empty_runner_tree();
     let slot_exe = state.config.runner_exe_path_for_slot(0);
     std::fs::create_dir_all(slot_exe.parent().expect("a slot debug dir")).expect("mkdir slot");
@@ -6699,18 +6700,7 @@ async fn spawn_named_over_a_paired_primary(
     std::fs::write(primary.join("paired_user.json"), r#"{"user_id":"op"}"#).expect("pair");
     std::fs::write(primary.join("auth_tokens.enc"), b"\x01tokens").expect("tokens");
 
-    // A live runner named the same: its name-keyed app-data trees.
-    let same_name_app_data = crate::process::app_data_dir_candidates(
-        &dirs,
-        &format!(
-            "instance-{}",
-            crate::process::sanitize_instance_name("paired-state")
-        ),
-    );
-    for tree in &same_name_app_data {
-        std::fs::create_dir_all(tree).expect("mkdir app-data tree");
-        std::fs::write(tree.join("marker"), b"live").expect("write marker");
-    }
+    let planted = before_spawn(&dirs);
 
     let mut request_body = serde_json::json!({
         "name": "paired-state",
@@ -6768,7 +6758,7 @@ async fn spawn_named_over_a_paired_primary(
     })
     .await;
     assert!(recorded, "the stub never recorded its secure-storage dir");
-    (side, same_name_app_data, root)
+    (side, planted, root)
 }
 
 /// A default (Harness-identity) spawn-named copies the primary's
@@ -6777,7 +6767,7 @@ async fn spawn_named_over_a_paired_primary(
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_named_projects_the_primarys_paired_state() {
-    let (saw, _, _root) = spawn_named_over_a_paired_primary(serde_json::json!({})).await;
+    let (saw, (), _root) = spawn_named_over_a_paired_primary(serde_json::json!({}), |_| ()).await;
     let listing = std::fs::read_to_string(saw.join("listing")).unwrap_or_default();
     assert_eq!(
         std::fs::read(saw.join("paired_user.json")).ok().as_deref(),
@@ -6795,8 +6785,11 @@ async fn spawn_named_projects_the_primarys_paired_state() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_identity_spawn_named_projects_no_paired_state() {
-    let (saw, _, _root) =
-        spawn_named_over_a_paired_primary(serde_json::json!({"fresh_device_identity": true})).await;
+    let (saw, _, _root) = spawn_named_over_a_paired_primary(
+        serde_json::json!({"fresh_device_identity": true}),
+        |_| (),
+    )
+    .await;
     let listing = std::fs::read_to_string(saw.join("listing")).unwrap_or_default();
     assert!(!saw.join("paired_user.json").exists(), "{listing}");
     assert!(!saw.join("auth_tokens.enc").exists(), "{listing}");
@@ -6850,7 +6843,34 @@ async fn spawn_named_with_a_missing_profile_is_refused_and_leaves_nothing() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_spawn_named_keeps_a_same_named_runners_app_data() {
-    let (_, trees, _root) = spawn_named_over_a_paired_primary(serde_json::json!({})).await;
+    // The `instance-<name>` app-data trees a live runner named `paired-state`
+    // owns, spelled out from the runner's known layout (name already
+    // sanitizer-clean), each with a marker.
+    let plant = |dirs: &crate::config::AmbientUserDirs| {
+        let sub = "instance-paired-state";
+        let local = dirs.data_local_dir().expect("At has a data-local dir");
+        let trees = vec![
+            local.join("qontinui-runner").join("dev-logs").join(sub),
+            local.join("qontinui-runner").join(sub),
+            local.join("com.qontinui.runner").join(sub),
+            dirs.config_dir()
+                .expect("At has a config dir")
+                .join("com.qontinui.runner")
+                .join(sub),
+            dirs.data_dir()
+                .expect("At has a data dir")
+                .join("qontinui-runner")
+                .join("restate")
+                .join("data")
+                .join(sub),
+        ];
+        for tree in &trees {
+            std::fs::create_dir_all(tree).expect("mkdir app-data tree");
+            std::fs::write(tree.join("marker"), b"live").expect("write marker");
+        }
+        trees
+    };
+    let (_, trees, _root) = spawn_named_over_a_paired_primary(serde_json::json!({}), plant).await;
     assert!(!trees.is_empty());
     for tree in &trees {
         assert_eq!(

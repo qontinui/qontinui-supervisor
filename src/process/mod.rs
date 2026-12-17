@@ -337,10 +337,7 @@ pub(crate) fn sanitize_instance_name(runner_name: &str) -> String {
 ///
 /// The bases are `dirs`' ([`crate::config::AmbientUserDirs`]), so a unit test's
 /// teardown probes its tempdir's, not the operator's.
-pub(crate) fn app_data_dir_candidates(
-    dirs: &crate::config::AmbientUserDirs,
-    subdir: &str,
-) -> Vec<PathBuf> {
+fn app_data_dir_candidates(dirs: &crate::config::AmbientUserDirs, subdir: &str) -> Vec<PathBuf> {
     let data_local = dirs.data_local_dir();
     let data = dirs.data_dir();
     let config = dirs.config_dir();
