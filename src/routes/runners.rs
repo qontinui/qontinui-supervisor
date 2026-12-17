@@ -2431,11 +2431,28 @@ pub struct SpawnNamedRequest {
     /// build failures short-circuit with HTTP 500 and no spawn happens.
     #[serde(default)]
     pub allow_stale_fallback: bool,
+    /// Mirror of `SpawnTestRequest::paired_profile_id`: copy the named
+    /// snapshot `~/.qontinui/profiles/<id>/` into the named runner's
+    /// secure-storage dir instead of the primary's live paired state. A
+    /// missing snapshot is `400 profile_not_found`. Refused together with
+    /// `fresh_device_identity: true`. Not persisted: it is read at
+    /// registration only.
+    #[serde(default)]
+    pub paired_profile_id: Option<String>,
     /// Mirror of `SpawnTestRequest::fresh_device_identity`: the named runner
     /// runs under its own device identity (no projected `machine.json`, no
-    /// `QONTINUI_MACHINE_ID`). Persisted with the runner's config, so a later
-    /// restart never re-projects the harness's identity. `spawn-named`
-    /// projects no paired state either way.
+    /// `QONTINUI_MACHINE_ID`, no paired state). Persisted with the runner's
+    /// config, so a later restart never re-projects the harness's identity.
+    ///
+    /// Paired state: a default (unflagged) spawn-named projects the PRIMARY's
+    /// `paired_user.json` + `auth_tokens.enc` (or the `paired_profile_id`
+    /// snapshot) into the runner's secure-storage dir at REGISTRATION, exactly
+    /// as spawn-test does, and reports it as `paired_state`. Without it the
+    /// runner is an enrolled device (the projected `machine.json`) with no
+    /// credential, and every HTTP session spawn answers `409
+    /// drain_unreadable`. A restart of an existing named runner never re-copies,
+    /// so a pairing the runner later makes itself is kept. A flagged spawn
+    /// projects nothing (`paired_state.status: "fresh_device_identity"`).
     #[serde(default)]
     pub fresh_device_identity: bool,
     /// Additional environment variables for the named runner — same contract
@@ -6489,9 +6506,11 @@ pub async fn spawn_named(
     // `rebuild: true` build rather than after it; the spawn path's
     // post-forwarder check stays the final authority. A `DISPLAY` in the
     // request's `extra_env` satisfies it, exactly as for spawn-test.
-    if let Some(conflict) =
-        fresh_device_identity_conflict(body.fresh_device_identity, None, &body.extra_env)
-    {
+    if let Some(conflict) = fresh_device_identity_conflict(
+        body.fresh_device_identity,
+        body.paired_profile_id.as_deref(),
+        &body.extra_env,
+    ) {
         return Ok((axum::http::StatusCode::BAD_REQUEST, Json(conflict)).into_response());
     }
     if let Some(refusal) = crate::process::env_forwarders::display_preflight_refusal(
@@ -6816,6 +6835,49 @@ async fn spawn_named_inner(
     // non-pool artifact instead of refusing it — and the response says so.
     *managed.allow_unverified_exe.write().await = body.allow_stale_fallback;
 
+    // Paired state, at REGISTRATION only (this is the new-runner path; a
+    // restart goes through `start_managed_runner` alone, so a pairing the named
+    // runner later makes itself is never overwritten). Same decision and
+    // destination as spawn-test: the primary's live paired state, or the
+    // `paired_profile_id` snapshot, lands in the runner's own secure-storage
+    // dir BEFORE it starts. Without it the projected `machine.json` makes the
+    // runner an enrolled device with no credential, its coord drain read 403s,
+    // and every HTTP session spawn answers `409 drain_unreadable`. A
+    // `fresh_device_identity` runner gets nothing.
+    let paired_state = match apply_paired_state_for_spawn(
+        &state.config.ambient_user_dirs,
+        crate::process::instance_root::DeviceIdentity::from_fresh_flag(
+            managed.config.fresh_device_identity,
+        ),
+        body.paired_profile_id.as_deref(),
+        &id,
+    ) {
+        Ok(report) => {
+            state
+                .logs
+                .emit(
+                    LogSource::Supervisor,
+                    LogLevel::Info,
+                    format!("spawn-named '{}' paired state applied: {}", id, report),
+                )
+                .await;
+            report
+        }
+        Err((status, body_json)) => {
+            // As at spawn-test: the copy may have created the instance dir
+            // before failing, and nothing reaps an unregistered runner's dir.
+            // `id` is uuid-unique, so nothing else owns this path.
+            if let Some(dest) =
+                crate::process::instance_config_dir(&state.config.ambient_user_dirs, &id)
+            {
+                let _ = std::fs::remove_dir_all(&dest);
+            }
+            let mut runners = state.runners.write().await;
+            runners.remove(&id);
+            return Ok((status, body_json));
+        }
+    };
+
     // This whole function runs on the task [`spawn_named`] detaches
     // ([`spawn_named_after_reservation`]), so the start, its settings row and the
     // health wait below all outlive a client that hangs up: a live named runner with
@@ -7030,6 +7092,8 @@ async fn spawn_named_inner(
     if body.fresh_device_identity {
         resp["device_identity"] = device_identity_report(&state.config.ambient_user_dirs, &id);
     }
+    // Same shape as spawn-test's `paired_state`.
+    resp["paired_state"] = paired_state;
     // Symmetric with spawn_test: always emit `frontend_stale`, plus a
     // diagnostic `frontend_stale_reason` when set. (Named runners don't get
     // the `frontend_strict` opt-out yet — they're long-lived, so callers who

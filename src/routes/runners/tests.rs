@@ -6634,3 +6634,153 @@ fn a_failed_start_clears_its_entered_mark_before_returning() {
         "start_failed must sit in the Err arm, before the disarm"
     );
 }
+
+// ---- spawn-named projects the primary's paired state ----------------------
+// Plan `2026-12-17-supervisor-temp-runners-refuse-every-http-session-spawn-drain-unreadable`
+// Phase 1: a named runner was provisioned an enrolled `machine.json` and no
+// credential, so every HTTP session spawn answered `409 drain_unreadable`.
+
+/// Drive `POST /runners/spawn-named` end to end over a stub exe with a paired
+/// fake primary, and return the new runner's secure-storage dir. The empty
+/// runner tree forces the `DistMissing` teardown, so the stub never outlives
+/// the call; the instance dir it was given stays behind to be read.
+#[cfg(unix)]
+async fn spawn_named_over_a_paired_primary(
+    extra: serde_json::Value,
+) -> (std::path::PathBuf, TempDir) {
+    let (state, root) = state_over_an_empty_runner_tree();
+    let slot_exe = state.config.runner_exe_path_for_slot(0);
+    std::fs::create_dir_all(slot_exe.parent().expect("a slot debug dir")).expect("mkdir slot");
+    std::fs::copy("/bin/bash", &slot_exe).expect("copy bash as the stub exe");
+    let script = root.path().join("spawn-stub.env");
+    std::fs::write(&script, SPAWN_STUB_SCRIPT).expect("write the stub's script");
+
+    let dirs = state.config.ambient_user_dirs.clone();
+    let primary = crate::process::primary_paired_state_dir(&dirs).expect("At has a data dir");
+    std::fs::create_dir_all(&primary).expect("mkdir primary");
+    std::fs::write(primary.join("paired_user.json"), r#"{"user_id":"op"}"#).expect("pair");
+    std::fs::write(primary.join("auth_tokens.enc"), b"\x01tokens").expect("tokens");
+
+    let mut request_body = serde_json::json!({
+        "name": "paired-state",
+        "rebuild": false,
+        "allow_stale_fallback": true,
+        "port": crate::test_ports::unheld_port(),
+        "extra_env": {"BASH_ENV": script.display().to_string()},
+    });
+    for (k, v) in extra.as_object().expect("an object") {
+        request_body[k] = v.clone();
+    }
+    let request: super::SpawnNamedRequest =
+        serde_json::from_value(request_body).expect("a spawn-named body");
+    let resp = super::spawn_named(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::Json(request),
+    )
+    .await
+    .expect("spawn-named renders its outcome");
+    let (status, body) = json_body(resp).await;
+    // The `DistMissing` refusal body carries no id: read it off the instance
+    // dirs the spawn created instead.
+    let id = body["id"].as_str().map(str::to_string).unwrap_or_else(|| {
+        let instances = dirs
+            .config_dir()
+            .expect("At has a config dir")
+            .join("com.qontinui.runner")
+            .join("instances");
+        let named: Vec<String> = std::fs::read_dir(&instances)
+            .unwrap_or_else(|e| panic!("no instances dir ({e}); {status} {body}"))
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("named-"))
+            .collect();
+        assert_eq!(named.len(), 1, "{named:?}; {status} {body}");
+        named[0].clone()
+    });
+    // Never leave a stub behind, whatever the outcome.
+    let _ = crate::process::manager::stop_runner_by_id(
+        &state,
+        &id,
+        true,
+        crate::process::manager::CloseIntent::Kill,
+    )
+    .await;
+    let dest = crate::process::instance_root::instance_secure_storage_dir(&dirs, &id)
+        .expect("a secure-storage dir");
+    (dest, root)
+}
+
+/// A default (Harness-identity) spawn-named copies the primary's
+/// `paired_user.json` + `auth_tokens.enc` into the runner's own secure-storage
+/// dir before it starts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_named_projects_the_primarys_paired_state() {
+    let (dest, _root) = spawn_named_over_a_paired_primary(serde_json::json!({})).await;
+    assert_eq!(
+        std::fs::read(dest.join("paired_user.json")).ok().as_deref(),
+        Some(&br#"{"user_id":"op"}"#[..]),
+        "paired_user.json must land in {dest:?}"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("auth_tokens.enc")).ok().as_deref(),
+        Some(&b"\x01tokens"[..]),
+        "auth_tokens.enc must land in {dest:?}"
+    );
+}
+
+/// A `fresh_device_identity: true` spawn-named projects neither file.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_identity_spawn_named_projects_no_paired_state() {
+    let (dest, _root) =
+        spawn_named_over_a_paired_primary(serde_json::json!({"fresh_device_identity": true})).await;
+    assert!(!dest.join("paired_user.json").exists(), "{dest:?}");
+    assert!(!dest.join("auth_tokens.enc").exists(), "{dest:?}");
+}
+
+/// spawn-named refuses `paired_profile_id` beside `fresh_device_identity:
+/// true`, as spawn-test does, before anything is reserved.
+#[tokio::test]
+async fn spawn_named_refuses_a_profile_with_a_fresh_identity() {
+    let (state, _root) = state_over_an_empty_runner_tree();
+    let request: super::SpawnNamedRequest = serde_json::from_value(serde_json::json!({
+        "name": "conflict",
+        "fresh_device_identity": true,
+        "paired_profile_id": "ci",
+    }))
+    .expect("a spawn-named body");
+    let resp = super::spawn_named(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::Json(request),
+    )
+    .await
+    .expect("a typed refusal");
+    let (status, body) = json_body(resp).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "fresh_device_identity_conflict");
+    assert_eq!(
+        body["conflicts_with"],
+        serde_json::json!(["paired_profile_id"])
+    );
+    assert!(
+        state
+            .runners
+            .read()
+            .await
+            .keys()
+            .all(|id| !id.starts_with("named-")),
+        "a refused spawn reserved a runner"
+    );
+}
+
+/// The success body reports the copy as `paired_state` (the handler needs a
+/// built frontend to reach it, so the field is pinned by source).
+#[test]
+fn spawn_named_reports_paired_state() {
+    let inner = fn_source("async fn spawn_named_inner(");
+    let sq = |text: &str| text.split_whitespace().collect::<String>();
+    assert!(sq(&inner).contains(&sq("resp[\"paired_state\"] = paired_state;")));
+}
