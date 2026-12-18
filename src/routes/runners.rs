@@ -6817,13 +6817,54 @@ async fn spawn_named_after_reservation(
 /// Nothing is reaped and the entry stays registered: reaping the instance root,
 /// embedded PG and app data under a live process, then dropping the entry,
 /// would leave a live runner nothing tracks. `DELETE /runners/{id}` (after a
-/// successful stop) finishes the teardown.
-fn teardown_incomplete(id: &str, refusal: &str, stop: SupervisorError) -> SupervisorError {
+/// successful stop) finishes the teardown. `persisted` says whether its
+/// settings row was written, i.e. whether a supervisor restart brings it back.
+fn teardown_incomplete(
+    id: &str,
+    refusal: &str,
+    persisted: bool,
+    stop: SupervisorError,
+) -> SupervisorError {
+    let persistence = if persisted {
+        "its settings row is kept, so a supervisor restart brings it back"
+    } else {
+        "it is NOT persisted, so a supervisor restart forgets it"
+    };
     SupervisorError::Other(format!(
         "spawn-named '{id}' was refused after its start ({refusal}), and its teardown could not \
-         stop it ({stop}); nothing was reaped and it stays registered but NOT persisted, so a \
-         supervisor restart forgets it — stop it and DELETE /runners/{id}"
+         stop it ({stop}); nothing was reaped and it stays registered ({persistence}) — stop it \
+         and DELETE /runners/{id}"
     ))
+}
+
+/// Stop a spawn-named refused after its start, then hold its lifecycle lock
+/// for the rest of the teardown. The stop takes and releases the lock itself
+/// (it is not reentrant), so the lock is re-taken after it: without it a
+/// `DELETE` or a start of this id could land between the stop and the reap,
+/// reaping trees that predate this spawn or a runner just started. A runner
+/// found running again once the lock is held is left alone, as for a failed
+/// stop.
+async fn stop_refused_spawn_and_hold(
+    state: &SharedState,
+    managed: &std::sync::Arc<crate::state::ManagedRunner>,
+    id: &str,
+    refusal: &str,
+    persisted: bool,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, SupervisorError> {
+    if let Err(stop) = manager::stop_runner_by_id(state, id, true, manager::CloseIntent::Kill).await
+    {
+        return Err(teardown_incomplete(id, refusal, persisted, stop));
+    }
+    let guard = managed.lifecycle.clone().lock_owned().await;
+    if managed.runner.read().await.running {
+        return Err(teardown_incomplete(
+            id,
+            refusal,
+            persisted,
+            SupervisorError::Process("it was started again before its teardown".to_string()),
+        ));
+    }
+    Ok(guard)
 }
 
 /// spawn-named from "Item A" on: build, start, wait, assemble. Returns the
@@ -7057,11 +7098,8 @@ async fn spawn_named_inner(
     // start, which the reap keeps.
     let settings_path = settings::settings_path(&state.config);
     if let Err(e) = settings::add_runner(&settings_path, &managed.config) {
-        if let Err(stop) =
-            manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await
-        {
-            return Err(teardown_incomplete(&id, &e.to_string(), stop));
-        }
+        let _lifecycle =
+            stop_refused_spawn_and_hold(&state, &managed, &id, &e.to_string(), false).await?;
         manager::reap_refused_spawn_instance_state(
             &state.config.ambient_user_dirs,
             &id,
@@ -7214,15 +7252,14 @@ async fn spawn_named_inner(
         // refusing to hand back because of its frontend. It has never hosted
         // a session, and leaving it running while also returning 503 would
         // leak it.
-        if let Err(stop) =
-            manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await
-        {
-            return Err(teardown_incomplete(
-                &id,
-                "its embedded frontend was refused",
-                stop,
-            ));
-        }
+        let _lifecycle = stop_refused_spawn_and_hold(
+            &state,
+            &managed,
+            &id,
+            "its embedded frontend was refused",
+            true,
+        )
+        .await?;
         // The settings row before the reap, as `DELETE` does: a failed
         // removal leaves the stopped runner intact and registered.
         let settings_path = settings::settings_path(&state.config);

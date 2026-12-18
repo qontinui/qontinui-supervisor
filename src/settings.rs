@@ -438,7 +438,12 @@ pub fn refuse_persisted_name_collision(
     name: &str,
 ) -> Result<(), crate::error::SupervisorError> {
     let _rmw = settings_rmw_lock();
-    let settings = load_settings_for_write(path).map_err(|e| unreadable(name, e))?;
+    let settings = load_settings_for_write(path).map_err(|e| {
+        crate::error::SupervisorError::Other(format!(
+            "cannot check runner name '{name}' against the persisted runners: the settings file \
+             is unreadable ({e})"
+        ))
+    })?;
     refuse_collision_in(&settings, None, name)
 }
 
