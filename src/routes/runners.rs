@@ -1109,13 +1109,20 @@ pub async fn remove_runner(
 
     // A settings file written before names were refused on collision can
     // hold two runners that share this one's `instance-<name>` app-data tree.
+    // Decided by the platform's exact sharing rule, not the case-folded
+    // refusal key: on Linux `Foo` and `foo` own two trees, and keeping
+    // `instance-Foo` because `foo` is registered would strand it.
+    //
+    // Known limit: two DELETEs of a legacy pair running at once each see the
+    // other still registered, so both keep the shared tree and it leaks.
+    // Reaping it after the removal instead would race a new same-named spawn
+    // into deleting that runner's live tree, which is worse than a leak.
     let name_shared = {
         let runners = state.runners.read().await;
-        let key = crate::process::instance_name_collision_key(&name);
         runners.iter().any(|(other, r)| {
             other != &id
                 && !r.config.kind().is_primary()
-                && crate::process::instance_name_collision_key(&r.config.name) == key
+                && crate::process::instance_trees_shared(&r.config.name, &name)
         })
     };
 
@@ -1146,9 +1153,12 @@ pub async fn remove_runner(
         manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
     }
 
-    state.runners.write().await.remove(&id);
+    // The settings row goes first: while the entry is still registered the
+    // name stays held, so a same-named spawn cannot pass the registry check
+    // and then collide with this row after its start.
     let path = settings::settings_path(&state.config);
     settings::remove_runner(&path, &id);
+    state.runners.write().await.remove(&id);
 
     // Clean up the per-runner exe copy (its whole directory, sidecars
     // included) for temp runners to prevent disk bloat.

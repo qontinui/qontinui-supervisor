@@ -313,6 +313,21 @@ pub(crate) fn instance_name_collision_key(runner_name: &str) -> String {
     sanitize_instance_name(runner_name).to_ascii_lowercase()
 }
 
+/// Whether two runner names resolve to the SAME `instance-<name>` directories
+/// on this platform: the sanitized names are equal, compared case-
+/// insensitively where the filesystem is (Windows, macOS) and exactly on
+/// Linux. Narrower than [`instance_name_collision_key`], which refuses a
+/// registration conservatively; a teardown deciding whether a tree is shared
+/// needs the exact answer, or a case-only legacy pair strands a tree on Linux.
+pub(crate) fn instance_trees_shared(a: &str, b: &str) -> bool {
+    let (a, b) = (sanitize_instance_name(a), sanitize_instance_name(b));
+    if cfg!(target_os = "linux") {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(&b)
+    }
+}
+
 /// Every base location under which `qontinui-runner`'s `instance::scope_path()`
 /// helper may have written an `instance-<sanitized_name>` per-instance tree —
 /// dev logs, macros/ai-workflows, prompts/playwright/contexts, and the Restate

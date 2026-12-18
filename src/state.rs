@@ -2594,9 +2594,11 @@ pub(crate) fn warn_colliding_runner_names(
         for b in &named[i + 1..] {
             if crate::process::instance_name_collision_key(&b.name) == key {
                 tracing::warn!(
-                    "Persisted runners '{}' (name '{}') and '{}' (name '{}') collide: both use \
-                     the app-data tree 'instance-{}' (dev logs, terminal sessions, Restate \
-                     journal). Remove one; a new registration with this name is refused.",
+                    "Persisted runners '{}' (name '{}') and '{}' (name '{}') collide: they map \
+                     to the app-data tree 'instance-{}' (dev logs, terminal sessions, Restate \
+                     journal; one shared tree unless they differ only in case on a \
+                     case-sensitive filesystem). Remove one; a new registration with this name \
+                     is refused.",
                     a.id,
                     a.name,
                     b.id,

@@ -377,8 +377,12 @@ pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error
         });
     }
     settings.runners.push(config.clone());
-    save_settings(path, &settings);
-    Ok(())
+    try_save_settings(path, &settings).map_err(|e| {
+        crate::error::SupervisorError::Other(format!(
+            "failed to persist runner '{}' to settings: {e}",
+            config.id
+        ))
+    })
 }
 
 /// Remove a runner config by ID from persistent settings.

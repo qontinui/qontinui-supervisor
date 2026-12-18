@@ -6979,6 +6979,20 @@ fn the_primary_holds_no_runner_name() {
     assert!(super::refuse_colliding_runner_name(&runners, "PRIMARY").is_ok());
 }
 
+/// Whether two names share their `instance-<name>` directories follows the
+/// platform's filesystem: exact on Linux, case-insensitive elsewhere. The
+/// registration refusal folds case everywhere; a teardown must not, or a
+/// case-only legacy pair strands a tree on Linux.
+#[test]
+fn instance_trees_shared_follows_the_filesystems_case_rule() {
+    assert!(crate::process::instance_trees_shared("a_b", "a b"));
+    assert!(!crate::process::instance_trees_shared("foo", "bar"));
+    assert_eq!(
+        crate::process::instance_trees_shared("Foo", "foo"),
+        !cfg!(target_os = "linux")
+    );
+}
+
 fn sanitized_of(name: &str) -> String {
     crate::process::sanitize_instance_name(name)
 }
