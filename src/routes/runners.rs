@@ -1149,8 +1149,10 @@ async fn remove_runner_detached(
     let name_shared = {
         let runners = state.runners.read().await;
         runners.iter().any(|(other, r)| {
+            // Only kinds spawned with `QONTINUI_INSTANCE_NAME` key such a
+            // tree; an external runner shares none.
             other != &id
-                && !r.config.kind().is_primary()
+                && (r.config.kind().is_named() || r.config.kind().is_temp())
                 && crate::process::instance_trees_shared(&r.config.name, &name)
         })
     };
@@ -7097,8 +7099,17 @@ async fn spawn_named_inner(
         // lock and only while this entry is still registered: a `DELETE` that
         // got here first has reaped it, and the name may already be a new
         // spawn's.
+        //
+        // Nor while it runs: a start that failed `RunnerAlreadyRunning` lost to
+        // another caller's `POST /runners/{id}/start` of this placeholder, and
+        // reaping then would delete a live runner's state and untrack it.
         let _lifecycle = managed.lifecycle.clone().lock_owned().await;
-        if manager::is_registered(&state, &managed).await {
+        let started_elsewhere = matches!(e, SupervisorError::RunnerAlreadyRunning) || {
+            let runner = managed.runner.read().await;
+            let spawns = managed.recent_spawns.read().await;
+            runner.running || manager::newest_spawn_is_up(runner.started_at, &spawns)
+        };
+        if !started_elsewhere && manager::is_registered(&state, &managed).await {
             manager::reap_refused_spawn_instance_state(
                 &state.config.ambient_user_dirs,
                 &id,
