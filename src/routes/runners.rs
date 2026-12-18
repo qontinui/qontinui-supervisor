@@ -1109,6 +1109,20 @@ pub async fn remove_runner(
         crate::process::stopped_cache::insert_and_evict(&mut cache, snapshot);
     }
 
+    // The settings row goes first, before the reap: a failed removal then
+    // returns with nothing reaped and the runner intact and registered (a row
+    // that outlived its entry would refuse this name only after a later
+    // spawn's start). A temp runner has no row, so the settings file is never
+    // its concern.
+    if !manager::is_temp_runner(&id) {
+        let path = settings::settings_path(&state.config);
+        if let Err(e) = settings::remove_runner(&path, &id) {
+            return Err(SupervisorError::Other(format!(
+                "Runner '{id}' was not removed: its settings row could not be removed ({e})"
+            )));
+        }
+    }
+
     // A settings file written before names were refused on collision can
     // hold two runners that share this one's `instance-<name>` app-data tree.
     // Decided by the platform's exact sharing rule, not the case-folded
@@ -1155,19 +1169,6 @@ pub async fn remove_runner(
         manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
     }
 
-    // The settings row goes first: while the entry is still registered the
-    // name stays held, so a same-named spawn cannot pass the registry check
-    // and then collide with this row after its start.
-    let path = settings::settings_path(&state.config);
-    if let Err(e) = settings::remove_runner(&path, &id) {
-        // Keep the entry: a row that outlived it would refuse this name only
-        // after a later spawn had started. The reap above is idempotent, so a
-        // retried DELETE finishes the job.
-        return Err(SupervisorError::Other(format!(
-            "Runner '{id}' was reaped but its settings row could not be removed ({e}); it \
-             stays registered, retry DELETE"
-        )));
-    }
     state.runners.write().await.remove(&id);
 
     // Clean up the per-runner exe copy (its whole directory, sidecars
@@ -1981,7 +1982,9 @@ pub async fn protect_runner(
     let settings_path = settings::settings_path(&state.config);
     {
         let _rmw = settings::settings_rmw_lock();
-        let mut settings = settings::load_settings(&settings_path);
+        let mut settings = settings::load_settings_for_write(&settings_path).map_err(|e| {
+            SupervisorError::Other(format!("Failed to persist protection setting: {e}"))
+        })?;
         if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
             cfg.protected = body.protected;
             if let Err(e) = settings::try_save_settings(&settings_path, &settings) {
@@ -6625,6 +6628,12 @@ pub async fn spawn_named(
         // Before anything is reserved: a refused name mints no placeholder,
         // no dev-action and nothing to reap.
         refuse_colliding_runner_name(&runners, &name)?;
+        // And against the persisted rows, before anything is built or started:
+        // a row the registry does not hold, or an unreadable settings file,
+        // would otherwise be found only by `settings::add_runner` after the
+        // runner had booted into that row's `instance-<name>` tree. That
+        // post-start write stays the final authority.
+        settings::refuse_persisted_name_collision(&settings::settings_path(&state.config), &name)?;
         let used_ports: std::collections::HashSet<u16> =
             runners.values().map(|r| r.config.port).collect();
         let port = match body.port {
@@ -7056,10 +7065,14 @@ async fn spawn_named_inner(
     if body.protected {
         {
             let _rmw = settings::settings_rmw_lock();
-            let mut settings = settings::load_settings(&settings_path);
-            if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
-                cfg.protected = true;
-                let _ = settings::try_save_settings(&settings_path, &settings);
+            match settings::load_settings_for_write(&settings_path) {
+                Ok(mut settings) => {
+                    if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
+                        cfg.protected = true;
+                        let _ = settings::try_save_settings(&settings_path, &settings);
+                    }
+                }
+                Err(e) => warn!("Not persisting protection for runner '{}': {e}", id),
             }
         }
         // Update runtime protection flag
@@ -7194,6 +7207,16 @@ async fn spawn_named_inner(
                 stop,
             ));
         }
+        // The settings row before the reap, as `DELETE` does: a failed
+        // removal leaves the stopped runner intact and registered.
+        let settings_path = settings::settings_path(&state.config);
+        if let Err(e) = settings::remove_runner(&settings_path, &id) {
+            return Err(SupervisorError::Other(format!(
+                "spawn-named '{id}' was refused (its embedded frontend) and stopped, but its \
+                 settings row could not be removed ({e}); it stays registered — remove it with \
+                 DELETE /runners/{id}"
+            )));
+        }
         // A named runner's stop keeps its instance state, and once it leaves
         // the registry nothing reaps it — so reap it here, or every refused
         // spawn-named strands a copy of the operator's paired state and the
@@ -7206,16 +7229,6 @@ async fn spawn_named_inner(
             &preexisting_name_dirs,
         )
         .await;
-        // The row first, as `DELETE` does: the entry holds the name until both
-        // are gone.
-        let settings_path = settings::settings_path(&state.config);
-        if let Err(e) = settings::remove_runner(&settings_path, &id) {
-            return Err(SupervisorError::Other(format!(
-                "spawn-named '{id}' was refused (its embedded frontend) and stopped, but its \
-                 settings row could not be removed ({e}); it stays registered — remove it with \
-                 DELETE /runners/{id}"
-            )));
-        }
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);

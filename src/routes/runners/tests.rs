@@ -6993,6 +6993,48 @@ fn instance_trees_shared_follows_the_filesystems_case_rule() {
     );
 }
 
+/// A persisted settings row the registry does not hold is checked BEFORE
+/// anything is reserved, built or started: spawn-named answers 409
+/// `name_collision` naming the row, with nothing registered and no dev-action.
+#[tokio::test]
+async fn spawn_named_refuses_a_persisted_colliding_row_before_it_starts() {
+    let (state, _root) = state_over_an_empty_runner_tree();
+    let mut row = crate::config::RunnerConfig::default_primary();
+    row.id = "named-9877-persisted".to_string();
+    row.name = "held".to_string();
+    row.port = crate::test_ports::unheld_port();
+    row.kind = super::RunnerKind::Named {
+        name: "held".to_string(),
+    };
+    crate::settings::add_runner(&crate::settings::settings_path(&state.config), &row)
+        .expect("persist the row");
+    let mut before: Vec<String> = state.runners.read().await.keys().cloned().collect();
+    before.sort();
+    let request: super::SpawnNamedRequest = serde_json::from_value(serde_json::json!({
+        "name": "HELD",
+        "rebuild": false,
+        "port": crate::test_ports::unheld_port(),
+    }))
+    .expect("a spawn-named body");
+    let resp = super::spawn_named(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::Json(request),
+    )
+    .await;
+    let (status, body) = match resp {
+        Ok(resp) => json_body(resp).await,
+        Err(err) => json_body(axum::response::IntoResponse::into_response(err)).await,
+    };
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "name_collision", "{body}");
+    assert_eq!(body["existing_id"], "named-9877-persisted", "{body}");
+    let mut ids: Vec<String> = state.runners.read().await.keys().cloned().collect();
+    ids.sort();
+    assert_eq!(ids, before, "the refused spawn reserved a runner");
+    assert!(state.dev_actions.read().await.recent(10).is_empty());
+}
+
 fn sanitized_of(name: &str) -> String {
     crate::process::sanitize_instance_name(name)
 }

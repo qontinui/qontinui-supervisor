@@ -390,24 +390,8 @@ fn migrate_settings(path: &Path) {
 /// a collision with itself.
 pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error::SupervisorError> {
     let _rmw = settings_rmw_lock();
-    let mut settings = load_settings_for_write(path).map_err(|e| {
-        crate::error::SupervisorError::Other(format!(
-            "refusing to persist runner '{}': the settings file is unreadable ({e})",
-            config.id
-        ))
-    })?;
-    let key = crate::process::instance_name_collision_key(&config.name);
-    if let Some(existing) = settings.runners.iter().find(|r| {
-        r.id != config.id
-            && !r.kind().is_primary()
-            && crate::process::instance_name_collision_key(&r.name) == key
-    }) {
-        return Err(crate::error::SupervisorError::RunnerNameCollision {
-            name: config.name.clone(),
-            sanitized: crate::process::sanitize_instance_name(&config.name),
-            existing_id: existing.id.clone(),
-        });
-    }
+    let mut settings = load_settings_for_write(path).map_err(|e| unreadable(&config.name, e))?;
+    refuse_collision_in(&settings, Some(&config.id), &config.name)?;
     settings.runners.push(config.clone());
     try_save_settings(path, &settings).map_err(|e| {
         crate::error::SupervisorError::Other(format!(
@@ -417,6 +401,47 @@ pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error
     })
 }
 
+fn unreadable(name: &str, e: String) -> crate::error::SupervisorError {
+    crate::error::SupervisorError::Other(format!(
+        "refusing to persist runner '{name}': the settings file is unreadable ({e})"
+    ))
+}
+
+/// Refuse `name` when a persisted non-primary row other than `except_id`
+/// collides with it ([`crate::process::instance_name_collision_key`]).
+fn refuse_collision_in(
+    settings: &PersistentSettings,
+    except_id: Option<&str>,
+    name: &str,
+) -> Result<(), crate::error::SupervisorError> {
+    let key = crate::process::instance_name_collision_key(name);
+    match settings.runners.iter().find(|r| {
+        Some(r.id.as_str()) != except_id
+            && !r.kind().is_primary()
+            && crate::process::instance_name_collision_key(&r.name) == key
+    }) {
+        Some(existing) => Err(crate::error::SupervisorError::RunnerNameCollision {
+            name: name.to_string(),
+            sanitized: crate::process::sanitize_instance_name(name),
+            existing_id: existing.id.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The read-only half of [`add_runner`]: refuse `name` when a persisted row
+/// collides with it, or when the settings file exists and is unreadable.
+/// spawn-named runs it before it builds or starts anything; `add_runner`
+/// after the start stays the final authority.
+pub fn refuse_persisted_name_collision(
+    path: &Path,
+    name: &str,
+) -> Result<(), crate::error::SupervisorError> {
+    let _rmw = settings_rmw_lock();
+    let settings = load_settings_for_write(path).map_err(|e| unreadable(name, e))?;
+    refuse_collision_in(&settings, None, name)
+}
+
 /// Remove a runner config by ID from persistent settings. An unreadable file
 /// is an error, not an empty list to save back, and so is a failed save: a row
 /// that outlives its registry entry would refuse its own name after the next
@@ -424,7 +449,12 @@ pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error
 pub fn remove_runner(path: &Path, id: &str) -> Result<(), String> {
     let _rmw = settings_rmw_lock();
     let mut settings = load_settings_for_write(path)?;
+    let before = settings.runners.len();
     settings.runners.retain(|r| r.id != id);
+    if settings.runners.len() == before {
+        // No row to remove: nothing to write.
+        return Ok(());
+    }
     try_save_settings(path, &settings)
 }
 
