@@ -2143,9 +2143,20 @@ fn temp_restart_keeps_the_instance_state() {
                 "manager::reap_runner_instance_state({dirs}, &id, &name)"
             )))
             .count(),
-        4,
-        "remove_runner, purge_stale_test_runners_core and spawn_named_inner's two post-start \
-         refusals (the start failure and the frontend refusal) must use the helper"
+        2,
+        "remove_runner and purge_stale_test_runners_core must use the helper"
+    );
+    assert_eq!(
+        routes
+            .matches(&sq(&format!(
+                "manager::reap_refused_spawn_instance_state({dirs}, &id, &name, \
+                 &preexisting_name_dirs)"
+            )))
+            .count(),
+        3,
+        "spawn_named_inner's three post-start refusals (the start failure, the settings \
+         collision and the frontend refusal) must reap through \
+         reap_refused_spawn_instance_state, sparing the trees that predate the start"
     );
     for (site, body) in [
         ("reap_stale_test_runners", sweep.as_str()),
@@ -2234,6 +2245,54 @@ async fn reap_runner_instance_state_keys_config_on_id_and_app_data_on_name() {
         assert!(
             !dir.exists(),
             "app-data tree {dir:?} (keyed on the name) survived the reap"
+        );
+    }
+}
+
+/// The teardown of a refused spawn removes the `instance-<name>` trees its
+/// start created and keeps the ones that existed before it, while still
+/// reaping the whole id-keyed half. Two of the five candidate trees are
+/// recorded as pre-existing; the other three appear after the record.
+#[tokio::test]
+async fn reap_refused_spawn_instance_state_keeps_only_trees_that_predate_the_start() {
+    let (dirs, _user_dirs) = temp_user_dirs();
+    let runner_id = "named-refused-selftest-id";
+    let runner_name = "refused-selftest-name";
+
+    let config_dir = instance_config_dir(&dirs, runner_id).expect("At resolves an instance root");
+    let app_data = crate::process::app_data_dir_candidates(
+        &dirs,
+        &format!(
+            "instance-{}",
+            crate::process::sanitize_instance_name(runner_name)
+        ),
+    );
+    assert_eq!(app_data.len(), 5, "{app_data:?}");
+    let (older, newer) = app_data.split_at(2);
+    for dir in older {
+        std::fs::create_dir_all(dir).expect("create dir");
+        std::fs::write(dir.join("marker.json"), b"{}").expect("write marker");
+    }
+    let preexisting = crate::process::existing_runner_app_data_dirs(&dirs, runner_name);
+    assert_eq!(preexisting, older.to_vec());
+    for dir in std::iter::once(&config_dir).chain(newer.iter()) {
+        std::fs::create_dir_all(dir).expect("create dir");
+        std::fs::write(dir.join("marker.json"), b"{}").expect("write marker");
+    }
+
+    reap_refused_spawn_instance_state(&dirs, runner_id, runner_name, &preexisting).await;
+
+    assert!(!config_dir.exists(), "{config_dir:?} (id-keyed) survived");
+    for dir in older {
+        assert!(
+            dir.join("marker.json").exists(),
+            "{dir:?} predates the start and was removed"
+        );
+    }
+    for dir in newer {
+        assert!(
+            !dir.exists(),
+            "{dir:?} was created by the start and survived"
         );
     }
 }

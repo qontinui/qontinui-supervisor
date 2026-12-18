@@ -6868,21 +6868,23 @@ fn plant_instance_trees(
     trees
 }
 
-/// A refused spawn-named reaps ALL of its own state, its `instance-<name>`
-/// app-data trees (its dev logs) included: names are refused on collision
-/// under the reservation lock, so no other registered runner shares them.
-/// Before that refusal a refused spawn-named could reap only its id-keyed
-/// state and left its own logs tree behind.
+/// A refused spawn-named keeps an `instance-<name>` app-data tree that
+/// existed before its start. The name check covers this supervisor's registry
+/// only, and the trees live in per-user data dirs another supervisor instance
+/// or a hand-launched runner can be using, so a tree the spawn did not create
+/// is not provably its own. (That it removes the trees it DID create is pinned
+/// on `manager::reap_refused_spawn_instance_state` directly.)
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_spawn_named_reaps_its_own_app_data() {
+async fn a_refused_spawn_named_keeps_app_data_that_predates_its_start() {
     let plant = |dirs: &crate::config::AmbientUserDirs| plant_instance_trees(dirs, "paired-state");
     let (_, trees, _root) = spawn_named_over_a_paired_primary(serde_json::json!({}), plant).await;
     assert!(!trees.is_empty());
     for tree in &trees {
-        assert!(
-            !tree.exists(),
-            "a refused spawn-named left its own app data at {tree:?}"
+        assert_eq!(
+            std::fs::read(tree.join("marker")).ok().as_deref(),
+            Some(&b"live"[..]),
+            "a refused spawn-named removed app data at {tree:?} that predates its start"
         );
     }
 }
@@ -6960,6 +6962,21 @@ async fn spawn_named_refuses_a_colliding_name_and_keeps_the_first_runners_tree()
             );
         }
     }
+}
+
+/// The primary is spawned without `QONTINUI_INSTANCE_NAME`, so its name keys
+/// no `instance-<name>` tree and blocks no named runner's name.
+#[test]
+fn the_primary_holds_no_runner_name() {
+    let mut primary = crate::config::RunnerConfig::default_primary();
+    primary.name = "Primary".to_string();
+    let mut runners = std::collections::HashMap::new();
+    runners.insert(
+        primary.id.clone(),
+        Arc::new(crate::state::ManagedRunner::new(primary, false)),
+    );
+    assert!(super::refuse_colliding_runner_name(&runners, "primary-two").is_ok());
+    assert!(super::refuse_colliding_runner_name(&runners, "PRIMARY").is_ok());
 }
 
 fn sanitized_of(name: &str) -> String {

@@ -2585,9 +2585,13 @@ pub(crate) fn warn_colliding_runner_names(
     runners: &[crate::config::RunnerConfig],
 ) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    for (i, a) in runners.iter().enumerate() {
+    // The primary keys no `instance-<name>` tree (it gets no
+    // `QONTINUI_INSTANCE_NAME`), so it collides with nothing.
+    let named: Vec<&crate::config::RunnerConfig> =
+        runners.iter().filter(|r| !r.kind().is_primary()).collect();
+    for (i, a) in named.iter().enumerate() {
         let key = crate::process::instance_name_collision_key(&a.name);
-        for b in &runners[i + 1..] {
+        for b in &named[i + 1..] {
             if crate::process::instance_name_collision_key(&b.name) == key {
                 tracing::warn!(
                     "Persisted runners '{}' (name '{}') and '{}' (name '{}') collide: both use \

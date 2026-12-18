@@ -154,9 +154,11 @@ pub enum SupervisorError {
     /// the on-box state conflicts with it. Name refusals that are about the
     /// request alone (empty, `primary`, `test-`) stay `Validation` / 400.
     #[error(
-        "Runner name '{name}' collides with registered runner '{existing_id}': both map to the \
-         app-data tree 'instance-{sanitized}' (a name is sanitized to [A-Za-z0-9-_] and compared \
-         case-insensitively). Choose another name, or remove '{existing_id}' first."
+        "Runner name '{name}' collides with registered runner '{existing_id}': the two are \
+         treated as the same name, because they would share the app-data tree \
+         'instance-{sanitized}' (a name is sanitized to [A-Za-z0-9-_]; names are also compared \
+         case-insensitively, since they share it on a case-insensitive filesystem). Choose \
+         another name, or remove '{existing_id}' first."
     )]
     RunnerNameCollision {
         name: String,

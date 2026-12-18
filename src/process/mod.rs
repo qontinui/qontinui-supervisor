@@ -377,6 +377,38 @@ fn app_data_dir_candidates(dirs: &crate::config::AmbientUserDirs, subdir: &str) 
     .collect()
 }
 
+/// The `instance-<name>` app-data directories that exist right now, among the
+/// candidates [`remove_runner_app_data_dirs`] would remove. A spawn records
+/// them before its start, so a teardown of that spawn can remove only what the
+/// spawn itself created ([`remove_runner_app_data_dirs_created_since`]).
+pub(crate) fn existing_runner_app_data_dirs(
+    dirs: &crate::config::AmbientUserDirs,
+    runner_name: &str,
+) -> Vec<PathBuf> {
+    let subdir = format!("instance-{}", sanitize_instance_name(runner_name));
+    app_data_dir_candidates(dirs, &subdir)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// [`remove_runner_app_data_dirs`], sparing every directory in `preexisting`
+/// (what [`existing_runner_app_data_dirs`] found before the spawn started).
+///
+/// For the teardown of a refused spawn: the name was refused on collision only
+/// within this supervisor's registry, and the trees live in per-user data dirs
+/// that another supervisor instance, or a hand-launched runner with the same
+/// `QONTINUI_INSTANCE_NAME`, can be using. A tree that existed before this
+/// spawn is not provably its own, so it is kept. A tree a foreign runner
+/// created during this spawn's start is not distinguishable and is removed.
+pub(crate) async fn remove_runner_app_data_dirs_created_since(
+    dirs: &crate::config::AmbientUserDirs,
+    runner_name: &str,
+    preexisting: &[PathBuf],
+) -> anyhow::Result<u32> {
+    remove_app_data_dirs_sparing(dirs, runner_name, false, preexisting).await
+}
+
 /// Remove per-instance app-data directories for a non-primary runner.
 ///
 /// The runner's `crate::instance::scope_path()` helper writes per-runner dev
@@ -409,6 +441,15 @@ pub async fn remove_runner_app_data_dirs(
     runner_name: &str,
     is_primary: bool,
 ) -> anyhow::Result<u32> {
+    remove_app_data_dirs_sparing(dirs, runner_name, is_primary, &[]).await
+}
+
+async fn remove_app_data_dirs_sparing(
+    dirs: &crate::config::AmbientUserDirs,
+    runner_name: &str,
+    is_primary: bool,
+    spare: &[PathBuf],
+) -> anyhow::Result<u32> {
     if is_primary {
         anyhow::bail!("refusing to remove the primary runner's app data dirs");
     }
@@ -417,6 +458,15 @@ pub async fn remove_runner_app_data_dirs(
     let mut removed = 0u32;
     for path in app_data_dir_candidates(dirs, &subdir) {
         if !path.exists() {
+            continue;
+        }
+        if spare.contains(&path) {
+            tracing::info!(
+                "Keeping per-instance app data for runner '{}' at {:?}: it existed before this \
+                 spawn started",
+                runner_name,
+                path
+            );
             continue;
         }
         match tokio::fs::remove_dir_all(&path).await {

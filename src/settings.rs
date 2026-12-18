@@ -365,11 +365,11 @@ fn migrate_settings(path: &Path) {
 pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error::SupervisorError> {
     let mut settings = load_settings(path);
     let key = crate::process::instance_name_collision_key(&config.name);
-    if let Some(existing) = settings
-        .runners
-        .iter()
-        .find(|r| r.id != config.id && crate::process::instance_name_collision_key(&r.name) == key)
-    {
+    if let Some(existing) = settings.runners.iter().find(|r| {
+        r.id != config.id
+            && !r.kind().is_primary()
+            && crate::process::instance_name_collision_key(&r.name) == key
+    }) {
         return Err(crate::error::SupervisorError::RunnerNameCollision {
             name: config.name.clone(),
             sanitized: crate::process::sanitize_instance_name(&config.name),

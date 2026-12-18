@@ -3406,6 +3406,31 @@ pub(crate) async fn reap_runner_instance_state(
     reap_runner_id_keyed_state(dirs, runner_id).await;
 }
 
+/// The teardown of a spawn refused after its start: the id-keyed half, plus
+/// only the `instance-<name>` app-data trees this spawn created — those not in
+/// `preexisting`, which the spawn read with
+/// [`crate::process::existing_runner_app_data_dirs`] before it started. A tree
+/// that was already there may belong to a runner outside this supervisor's
+/// registry, so it is kept
+/// ([`crate::process::remove_runner_app_data_dirs_created_since`]).
+pub(crate) async fn reap_refused_spawn_instance_state(
+    dirs: &crate::config::AmbientUserDirs,
+    runner_id: &str,
+    runner_name: &str,
+    preexisting: &[std::path::PathBuf],
+) {
+    if let Err(e) =
+        crate::process::remove_runner_app_data_dirs_created_since(dirs, runner_name, preexisting)
+            .await
+    {
+        warn!(
+            "Failed to remove per-instance app data for refused runner '{}': {}",
+            runner_name, e
+        );
+    }
+    reap_runner_id_keyed_state(dirs, runner_id).await;
+}
+
 /// The id-keyed half of [`reap_runner_instance_state`]: remove the isolated
 /// WebView2 profile (Windows), stop the orphaned embedded-PG cluster in the
 /// runner's instance root, then remove that root (which holds its copy of the

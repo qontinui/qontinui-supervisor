@@ -915,7 +915,14 @@ pub async fn runners_by_unit(
 /// tree: dev logs, the terminal-session registry, the Restate journal, macros
 /// and prompts. Both registration routes call it under the registry write lock
 /// that also inserts the new entry, so two concurrent registrations cannot
-/// both pass, and a refused one has reserved nothing.
+/// both pass, and a refused one has reserved nothing. The primary is never a
+/// holder: it is spawned without `QONTINUI_INSTANCE_NAME`, so its name keys no
+/// `instance-<name>` tree.
+///
+/// The uniqueness this gives is within THIS supervisor's registry. The trees
+/// live in the per-user data dirs, which another supervisor instance or a
+/// hand-launched runner on the same account can also be using, so a teardown
+/// must not read a passed check as proof that a tree is its own.
 pub(crate) fn refuse_colliding_runner_name(
     runners: &std::collections::HashMap<String, Arc<ManagedRunner>>,
     name: &str,
@@ -923,7 +930,10 @@ pub(crate) fn refuse_colliding_runner_name(
     let key = crate::process::instance_name_collision_key(name);
     let mut holders: Vec<&String> = runners
         .iter()
-        .filter(|(_, r)| crate::process::instance_name_collision_key(&r.config.name) == key)
+        .filter(|(_, r)| {
+            !r.config.kind().is_primary()
+                && crate::process::instance_name_collision_key(&r.config.name) == key
+        })
         .map(|(id, _)| id)
         .collect();
     // Deterministic when a legacy settings file already holds a colliding pair.
@@ -971,7 +981,7 @@ pub async fn add_runner(
     // Check for port conflicts, allocate the Restate triple (when server_mode),
     // build the RunnerConfig, and insert — all under a single write lock so
     // allocation is race-free against concurrent registrations.
-    let runner_config = {
+    {
         let mut runners = state.runners.write().await;
         refuse_colliding_runner_name(&runners, &name)?;
         for existing in runners.values() {
@@ -1016,22 +1026,19 @@ pub async fn add_runner(
 
         // External runners are never crash-auto-restarted (the supervisor
         // has no spawn provenance for them) — watchdog defaults off.
+        // Persist before the insert, still under the lock: a persisted row the
+        // registry does not hold can collide with this name, and refusing here
+        // leaves nothing to roll back — no entry another registration could be
+        // refused against in the meantime.
+        let path = settings::settings_path(&state.config);
+        settings::add_runner(&path, &runner_config)?;
+
         let managed = Arc::new(ManagedRunner::new_with_log_dir(
-            runner_config.clone(),
+            runner_config,
             false,
             state.config.log_dir.as_deref(),
         ));
         runners.insert(id.clone(), managed);
-        runner_config
-    };
-
-    // Persist to settings
-    let path = settings::settings_path(&state.config);
-    if let Err(e) = settings::add_runner(&path, &runner_config) {
-        // A persisted row the registry does not hold collides with this name.
-        // Nothing has started, so dropping the entry undoes the registration.
-        state.runners.write().await.remove(&id);
-        return Err(e);
     }
 
     state
@@ -1102,18 +1109,15 @@ pub async fn remove_runner(
 
     // A settings file written before names were refused on collision can
     // hold two runners that share this one's `instance-<name>` app-data tree.
-    // Decided under the same lock as the removal.
     let name_shared = {
-        let mut runners = state.runners.write().await;
-        runners.remove(&id);
+        let runners = state.runners.read().await;
         let key = crate::process::instance_name_collision_key(&name);
-        runners
-            .values()
-            .any(|r| crate::process::instance_name_collision_key(&r.config.name) == key)
+        runners.iter().any(|(other, r)| {
+            other != &id
+                && !r.config.kind().is_primary()
+                && crate::process::instance_name_collision_key(&r.config.name) == key
+        })
     };
-
-    let path = settings::settings_path(&state.config);
-    settings::remove_runner(&path, &id);
 
     // Best-effort: the runner's per-instance state — isolated WebView2
     // profile, `instance-<name>` app-data trees (keyed off the name, which is
@@ -1122,6 +1126,13 @@ pub async fn remove_runner(
     // reached here (the is_primary check above returns early). When another
     // registered runner shares the name's tree, only the id-keyed half is
     // this runner's to remove.
+    //
+    // The reap runs while the entry is still registered, so the name stays
+    // held until it is done: a spawn-named of the same name meanwhile is
+    // refused 409 rather than booting into a tree this reap is removing. No
+    // registration of a colliding name can land between the read above and the
+    // removal below for the same reason, and the lifecycle lock keeps this
+    // runner from starting.
     if name_shared {
         warn!(
             "Removing runner '{}' without its 'instance-{}' app-data trees: another registered \
@@ -1134,6 +1145,10 @@ pub async fn remove_runner(
     } else {
         manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
     }
+
+    state.runners.write().await.remove(&id);
+    let path = settings::settings_path(&state.config);
+    settings::remove_runner(&path, &id);
 
     // Clean up the per-runner exe copy (its whole directory, sidecars
     // included) for temp runners to prevent disk bloat.
@@ -6941,6 +6956,13 @@ async fn spawn_named_inner(
     // health wait below all outlive a client that hangs up: a live named runner with
     // no row would not survive a supervisor restart.
     //
+    // The `instance-<name>` trees already on disk before this start. The name
+    // check is registry-wide only, so a post-start refusal below removes just
+    // the trees this spawn created and keeps these
+    // (`manager::reap_refused_spawn_instance_state`).
+    let preexisting_name_dirs =
+        crate::process::existing_runner_app_data_dirs(&state.config.ambient_user_dirs, &name);
+
     // Start the runner using the Arc captured at insertion time (race-free — no
     // re-lookup of `id` which could fail transiently under concurrent load).
     if let Err(e) = manager::start_managed_runner(
@@ -6953,11 +6975,15 @@ async fn spawn_named_inner(
     {
         // As at spawn-test: the instance dir the paired-state copy just
         // populated holds a copy of the operator's credential store, and the
-        // instance-dir reaper only visits registered runners, so reap it. The
-        // name was refused on collision under the reservation lock, and this
-        // runner's placeholder has held it since, so the `instance-<name>`
-        // trees are this runner's own too.
-        manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
+        // instance-dir reaper only visits registered runners, so reap it, with
+        // the `instance-<name>` trees this start created.
+        manager::reap_refused_spawn_instance_state(
+            &state.config.ambient_user_dirs,
+            &id,
+            &name,
+            &preexisting_name_dirs,
+        )
+        .await;
         let mut runners = state.runners.write().await;
         runners.remove(&id);
         return Err(e);
@@ -6966,10 +6992,18 @@ async fn spawn_named_inner(
     // Persist to settings (named runners survive restarts). A persisted row
     // the registry does not hold can still collide with the name; then tear
     // the runner just started back down, as the frontend refusal below does.
+    // That row's runner owns any `instance-<name>` tree that predates this
+    // start, which the reap keeps.
     let settings_path = settings::settings_path(&state.config);
     if let Err(e) = settings::add_runner(&settings_path, &managed.config) {
         let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
-        manager::reap_runner_id_keyed_state(&state.config.ambient_user_dirs, &id).await;
+        manager::reap_refused_spawn_instance_state(
+            &state.config.ambient_user_dirs,
+            &id,
+            &name,
+            &preexisting_name_dirs,
+        )
+        .await;
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);
@@ -7111,11 +7145,16 @@ async fn spawn_named_inner(
         let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
         // A named runner's stop keeps its instance state, and once it leaves
         // the registry nothing reaps it — so reap it here, or every refused
-        // spawn-named strands a copy of the operator's paired state and its
-        // `instance-<name>` logs tree. All of it: the name was refused on
-        // collision under the reservation lock, and this runner's placeholder
-        // has held it since, so no other registered runner shares the tree.
-        manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
+        // spawn-named strands a copy of the operator's paired state and the
+        // `instance-<name>` logs tree its start created. A tree that predates
+        // this start may be another supervisor's runner's, so it is kept.
+        manager::reap_refused_spawn_instance_state(
+            &state.config.ambient_user_dirs,
+            &id,
+            &name,
+            &preexisting_name_dirs,
+        )
+        .await;
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);
