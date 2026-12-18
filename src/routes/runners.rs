@@ -6837,25 +6837,40 @@ fn teardown_incomplete(
     ))
 }
 
+/// What [`stop_refused_spawn_and_hold`] leaves the teardown to do.
+enum RefusedSpawnTeardown {
+    /// This spawn's entry is still registered, stopped, and its lifecycle lock
+    /// is held: remove its row, reap and drop the entry under the guard.
+    Held(tokio::sync::OwnedMutexGuard<()>),
+    /// Something else (a `DELETE`) already removed this spawn's entry, and
+    /// with it its row and instance state. Touch nothing: the name may already
+    /// belong to a new spawn whose trees a reap here would remove.
+    AlreadyRemoved,
+}
+
 /// Stop a spawn-named refused after its start, then hold its lifecycle lock
 /// for the rest of the teardown. The stop takes and releases the lock itself
-/// (it is not reentrant), so the lock is re-taken after it: without it a
-/// `DELETE` or a start of this id could land between the stop and the reap,
-/// reaping trees that predate this spawn or a runner just started. A runner
-/// found running again once the lock is held is left alone, as for a failed
-/// stop.
+/// (it is not reentrant), so the lock is re-taken after it, and the entry is
+/// re-checked under it: without both, a `DELETE` or a start of this id landing
+/// between the stop and the reap would have this teardown reap trees a later
+/// same-named spawn created, or a runner just started. A runner found running
+/// again is left alone, as for a failed stop.
 async fn stop_refused_spawn_and_hold(
     state: &SharedState,
     managed: &std::sync::Arc<crate::state::ManagedRunner>,
     id: &str,
     refusal: &str,
     persisted: bool,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, SupervisorError> {
-    if let Err(stop) = manager::stop_runner_by_id(state, id, true, manager::CloseIntent::Kill).await
-    {
-        return Err(teardown_incomplete(id, refusal, persisted, stop));
+) -> Result<RefusedSpawnTeardown, SupervisorError> {
+    match manager::stop_runner_by_id(state, id, true, manager::CloseIntent::Kill).await {
+        Ok(_) => {}
+        Err(SupervisorError::RunnerNotFound(_)) => return Ok(RefusedSpawnTeardown::AlreadyRemoved),
+        Err(stop) => return Err(teardown_incomplete(id, refusal, persisted, stop)),
     }
     let guard = managed.lifecycle.clone().lock_owned().await;
+    if !manager::is_registered(state, managed).await {
+        return Ok(RefusedSpawnTeardown::AlreadyRemoved);
+    }
     if managed.runner.read().await.running {
         return Err(teardown_incomplete(
             id,
@@ -6864,7 +6879,7 @@ async fn stop_refused_spawn_and_hold(
             SupervisorError::Process("it was started again before its teardown".to_string()),
         ));
     }
-    Ok(guard)
+    Ok(RefusedSpawnTeardown::Held(guard))
 }
 
 /// spawn-named from "Item A" on: build, start, wait, assemble. Returns the
@@ -7078,16 +7093,21 @@ async fn spawn_named_inner(
         // As at spawn-test: the instance dir the paired-state copy just
         // populated holds a copy of the operator's credential store, and the
         // instance-dir reaper only visits registered runners, so reap it, with
-        // the `instance-<name>` trees this start created.
-        manager::reap_refused_spawn_instance_state(
-            &state.config.ambient_user_dirs,
-            &id,
-            &name,
-            &preexisting_name_dirs,
-        )
-        .await;
-        let mut runners = state.runners.write().await;
-        runners.remove(&id);
+        // the `instance-<name>` trees this start created. Under the lifecycle
+        // lock and only while this entry is still registered: a `DELETE` that
+        // got here first has reaped it, and the name may already be a new
+        // spawn's.
+        let _lifecycle = managed.lifecycle.clone().lock_owned().await;
+        if manager::is_registered(&state, &managed).await {
+            manager::reap_refused_spawn_instance_state(
+                &state.config.ambient_user_dirs,
+                &id,
+                &name,
+                &preexisting_name_dirs,
+            )
+            .await;
+            state.runners.write().await.remove(&id);
+        }
         return Err(e);
     }
 
@@ -7098,8 +7118,11 @@ async fn spawn_named_inner(
     // start, which the reap keeps.
     let settings_path = settings::settings_path(&state.config);
     if let Err(e) = settings::add_runner(&settings_path, &managed.config) {
-        let _lifecycle =
-            stop_refused_spawn_and_hold(&state, &managed, &id, &e.to_string(), false).await?;
+        let RefusedSpawnTeardown::Held(_lifecycle) =
+            stop_refused_spawn_and_hold(&state, &managed, &id, &e.to_string(), false).await?
+        else {
+            return Err(e);
+        };
         manager::reap_refused_spawn_instance_state(
             &state.config.ambient_user_dirs,
             &id,
@@ -7252,7 +7275,7 @@ async fn spawn_named_inner(
         // refusing to hand back because of its frontend. It has never hosted
         // a session, and leaving it running while also returning 503 would
         // leak it.
-        let _lifecycle = stop_refused_spawn_and_hold(
+        let teardown = stop_refused_spawn_and_hold(
             &state,
             &managed,
             &id,
@@ -7260,6 +7283,14 @@ async fn spawn_named_inner(
             true,
         )
         .await?;
+        let RefusedSpawnTeardown::Held(_lifecycle) = teardown else {
+            // Already deleted by someone else: nothing of it is left to tear down.
+            state.notify_health_change();
+            return Ok((
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                frontend_refusal_body(reason, stale_slot_id, checked_tree),
+            ));
+        };
         // The settings row before the reap, as `DELETE` does: a failed
         // removal leaves the stopped runner intact and registered.
         let settings_path = settings::settings_path(&state.config);

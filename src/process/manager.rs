@@ -2376,7 +2376,7 @@ pub async fn boot_start_runner(
 /// that waited for the entry's lifecycle lock asks before acting on it: the
 /// holder may have been a `test-*` stop, which removes the entry and whose port
 /// a later spawn may have taken.
-async fn is_registered(state: &SharedState, managed: &Arc<ManagedRunner>) -> bool {
+pub(crate) async fn is_registered(state: &SharedState, managed: &Arc<ManagedRunner>) -> bool {
     state
         .get_runner(&managed.config.id)
         .await

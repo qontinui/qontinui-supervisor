@@ -429,8 +429,10 @@ fn refuse_collision_in(
     }
 }
 
-/// The read-only half of [`add_runner`]: refuse `name` when a persisted row
-/// collides with it, or when the settings file exists and is unreadable.
+/// The check half of [`add_runner`], which writes no row: refuse `name` when a
+/// persisted row collides with it, or when the settings file exists and is
+/// unreadable. (Its load may run the one-shot on-disk shape migration, as every
+/// load does.)
 /// spawn-named runs it before it builds or starts anything; `add_runner`
 /// after the start stays the final authority.
 pub fn refuse_persisted_name_collision(
