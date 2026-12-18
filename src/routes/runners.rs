@@ -1159,7 +1159,15 @@ pub async fn remove_runner(
     // name stays held, so a same-named spawn cannot pass the registry check
     // and then collide with this row after its start.
     let path = settings::settings_path(&state.config);
-    settings::remove_runner(&path, &id);
+    if let Err(e) = settings::remove_runner(&path, &id) {
+        // Keep the entry: a row that outlived it would refuse this name only
+        // after a later spawn had started. The reap above is idempotent, so a
+        // retried DELETE finishes the job.
+        return Err(SupervisorError::Other(format!(
+            "Runner '{id}' was reaped but its settings row could not be removed ({e}); it \
+             stays registered, retry DELETE"
+        )));
+    }
     state.runners.write().await.remove(&id);
 
     // Clean up the per-runner exe copy (its whole directory, sidecars
@@ -6780,6 +6788,19 @@ async fn spawn_named_after_reservation(
     Ok((status, minted.stamp(resp)))
 }
 
+/// A spawn-named refused after its start whose runner could not be stopped.
+/// Nothing is reaped and the entry stays registered: reaping the instance root,
+/// embedded PG and app data under a live process, then dropping the entry,
+/// would leave a live runner nothing tracks. `DELETE /runners/{id}` (after a
+/// successful stop) finishes the teardown.
+fn teardown_incomplete(id: &str, refusal: &str, stop: SupervisorError) -> SupervisorError {
+    SupervisorError::Other(format!(
+        "spawn-named '{id}' was refused after its start ({refusal}), and its teardown could not \
+         stop it ({stop}); nothing was reaped and it stays registered — stop it and DELETE \
+         /runners/{id}"
+    ))
+}
+
 /// spawn-named from "Item A" on: build, start, wait, assemble. Returns the
 /// `(status, body)` [`spawn_run_result`] maps, so the handler records the
 /// spawn's terminal result before it renders an `Err`.
@@ -7011,7 +7032,11 @@ async fn spawn_named_inner(
     // start, which the reap keeps.
     let settings_path = settings::settings_path(&state.config);
     if let Err(e) = settings::add_runner(&settings_path, &managed.config) {
-        let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
+        if let Err(stop) =
+            manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await
+        {
+            return Err(teardown_incomplete(&id, &e.to_string(), stop));
+        }
         manager::reap_refused_spawn_instance_state(
             &state.config.ambient_user_dirs,
             &id,
@@ -7160,7 +7185,15 @@ async fn spawn_named_inner(
         // refusing to hand back because of its frontend. It has never hosted
         // a session, and leaving it running while also returning 503 would
         // leak it.
-        let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
+        if let Err(stop) =
+            manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await
+        {
+            return Err(teardown_incomplete(
+                &id,
+                "its embedded frontend was refused",
+                stop,
+            ));
+        }
         // A named runner's stop keeps its instance state, and once it leaves
         // the registry nothing reaps it — so reap it here, or every refused
         // spawn-named strands a copy of the operator's paired state and the
@@ -7176,7 +7209,13 @@ async fn spawn_named_inner(
         // The row first, as `DELETE` does: the entry holds the name until both
         // are gone.
         let settings_path = settings::settings_path(&state.config);
-        settings::remove_runner(&settings_path, &id);
+        if let Err(e) = settings::remove_runner(&settings_path, &id) {
+            return Err(SupervisorError::Other(format!(
+                "spawn-named '{id}' was refused (its embedded frontend) and stopped, but its \
+                 settings row could not be removed ({e}); it stays registered — remove it with \
+                 DELETE /runners/{id}"
+            )));
+        }
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);

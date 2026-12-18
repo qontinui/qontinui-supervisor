@@ -244,7 +244,7 @@ pub(crate) fn settings_rmw_lock() -> std::sync::MutexGuard<'static, ()> {
 /// an empty one: a missing file is the default, but a file that exists and
 /// does not read or parse is an error, so a save cannot overwrite every
 /// persisted row on the strength of a failed read.
-fn load_settings_for_write(path: &Path) -> Result<PersistentSettings, String> {
+pub(crate) fn load_settings_for_write(path: &Path) -> Result<PersistentSettings, String> {
     migrate_settings(path);
     match std::fs::read_to_string(path) {
         Ok(content) => serde_json::from_str(&content).map_err(|e| format!("parse {:?}: {e}", path)),
@@ -417,19 +417,28 @@ pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error
     })
 }
 
-/// Remove a runner config by ID from persistent settings.
-pub fn remove_runner(path: &Path, id: &str) {
+/// Remove a runner config by ID from persistent settings. An unreadable file
+/// is an error, not an empty list to save back, and so is a failed save: a row
+/// that outlives its registry entry would refuse its own name after the next
+/// spawn's start.
+pub fn remove_runner(path: &Path, id: &str) -> Result<(), String> {
     let _rmw = settings_rmw_lock();
-    let mut settings = load_settings(path);
+    let mut settings = load_settings_for_write(path)?;
     settings.runners.retain(|r| r.id != id);
-    save_settings(path, &settings);
+    try_save_settings(path, &settings)
 }
 
 /// Update a runner config by ID in persistent settings.
 #[allow(dead_code)]
 pub fn update_runner(path: &Path, config: &RunnerConfig) {
     let _rmw = settings_rmw_lock();
-    let mut settings = load_settings(path);
+    let mut settings = match load_settings_for_write(path) {
+        Ok(settings) => settings,
+        Err(e) => {
+            warn!("Not updating runner '{}' in settings: {e}", config.id);
+            return;
+        }
+    };
     if let Some(existing) = settings.runners.iter_mut().find(|r| r.id == config.id) {
         *existing = config.clone();
     }
@@ -478,7 +487,7 @@ mod tests {
         std::thread::scope(|scope| {
             for i in 0..16u16 {
                 let path = &path;
-                scope.spawn(move || remove_runner(path, &format!("old-{i}")));
+                scope.spawn(move || remove_runner(path, &format!("old-{i}")).expect("remove"));
                 scope.spawn(move || {
                     add_runner(
                         path,
@@ -500,8 +509,8 @@ mod tests {
     }
 
     /// A settings file that exists and does not parse is not read as empty:
-    /// the add is refused and the file is left as it was, instead of being
-    /// overwritten with one row.
+    /// an add or a remove is refused and the file is left as it was, instead
+    /// of being overwritten.
     #[test]
     fn add_runner_refuses_an_unparseable_settings_file_and_leaves_it() {
         let dir = TempDir::new().unwrap();
@@ -513,6 +522,8 @@ mod tests {
             matches!(err, crate::error::SupervisorError::Other(_)),
             "{err:?}"
         );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        remove_runner(&path, "named-9877-a").expect_err("so must a remove");
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
     }
 

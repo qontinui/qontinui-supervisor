@@ -48,7 +48,14 @@ async fn persist_ai_settings(state: &SharedState) {
     let path = settings::settings_path(&state.config);
     // Load existing settings to preserve runner configs, then update AI fields
     let _rmw = settings::settings_rmw_lock();
-    let existing = settings::load_settings(&path);
+    // An unreadable file is not an empty runner list to save back over.
+    let existing = match settings::load_settings_for_write(&path) {
+        Ok(existing) => existing,
+        Err(e) => {
+            tracing::warn!("Not persisting AI settings: {e}");
+            return;
+        }
+    };
     let s = PersistentSettings {
         ai_provider: Some(ai.provider.clone()),
         ai_model: Some(ai.model.clone()),
