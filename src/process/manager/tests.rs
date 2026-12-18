@@ -2143,8 +2143,9 @@ fn temp_restart_keeps_the_instance_state() {
                 "manager::reap_runner_instance_state({dirs}, &id, &name)"
             )))
             .count(),
-        2,
-        "remove_runner and purge_stale_test_runners_core must use the helper"
+        4,
+        "remove_runner, purge_stale_test_runners_core and spawn_named_inner's two post-start \
+         refusals (the start failure and the frontend refusal) must use the helper"
     );
     for (site, body) in [
         ("reap_stale_test_runners", sweep.as_str()),
@@ -2163,15 +2164,10 @@ fn temp_restart_keeps_the_instance_state() {
     }
 
     let helper = body_of("pub(crate) async fn reap_runner_instance_state(");
-    for removal in [
-        "remove_webview2_user_data_folder(runner_id, false)",
-        "remove_runner_app_data_dirs(dirs, runner_name, false)",
-    ] {
-        assert!(
-            helper.contains(&sq(removal)),
-            "reap_runner_instance_state must include {removal}"
-        );
-    }
+    assert!(
+        helper.contains(&sq("remove_runner_app_data_dirs(dirs, runner_name, false)")),
+        "reap_runner_instance_state must include remove_runner_app_data_dirs(dirs, runner_name, false)"
+    );
     // The id-keyed half lives in `reap_runner_id_keyed_state`, which a refused
     // spawn-named calls alone; the full helper must still reach it.
     assert!(
@@ -2182,6 +2178,18 @@ fn temp_restart_keeps_the_instance_state() {
     assert!(
         id_keyed.contains(&sq("remove_instance_config_dir(dirs, runner_id, false)")),
         "reap_runner_id_keyed_state must include remove_instance_config_dir(dirs, runner_id, false)"
+    );
+    // The WebView2 profile is keyed by the runner ID, so it lives in the
+    // id-keyed half: a refused spawn-named on Windows reaps only that half and
+    // must not strand it. The full helper still reaches it through that half.
+    assert!(
+        id_keyed.contains(&sq("remove_webview2_user_data_folder(runner_id, false)")),
+        "reap_runner_id_keyed_state must include remove_webview2_user_data_folder(runner_id, false)"
+    );
+    assert!(
+        !helper.contains("remove_webview2_user_data_folder("),
+        "reap_runner_instance_state must reach the WebView2 removal only through \
+         reap_runner_id_keyed_state"
     );
     assert!(
         !id_keyed.contains("remove_runner_app_data_dirs("),

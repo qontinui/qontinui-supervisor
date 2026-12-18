@@ -3375,8 +3375,7 @@ pub(crate) fn reap_instance_state_on_stop(restart_requested: bool) -> bool {
 
 /// Delete everything a non-primary runner keeps on disk under its identity,
 /// other than its exe copy ([`remove_runner_exe_copy`], which a restart
-/// redeploys): the isolated WebView2 profile (Windows), the `instance-<name>`
-/// app-data trees ([`remove_runner_app_data_dirs`]), and the
+/// redeploys): the `instance-<name>` app-data trees ([`remove_runner_app_data_dirs`]), and the
 /// [`crate::process::instance_config_dir`] holding its copy of the pairing. Best-effort; each
 /// failure is logged. `runner_name` is `config.name` — what the runner
 /// received as `QONTINUI_INSTANCE_NAME` — not the id.
@@ -3396,20 +3395,6 @@ pub(crate) async fn reap_runner_instance_state(
     runner_id: &str,
     runner_name: &str,
 ) {
-    #[cfg(windows)]
-    {
-        // The legacy per-runner WebView2 folder is resolved by qontinui-types
-        // from `%LOCALAPPDATA%`, not through `dirs`, so only a supervisor on
-        // the platform's per-user dirs removes it.
-        if *dirs == crate::config::AmbientUserDirs::Read {
-            if let Err(e) = remove_webview2_user_data_folder(runner_id, false).await {
-                warn!(
-                    "Failed to remove WebView2 data folder for runner '{}': {}",
-                    runner_id, e
-                );
-            }
-        }
-    }
     // Keyed off the config name, because that is what the runner received as
     // QONTINUI_INSTANCE_NAME.
     if let Err(e) = remove_runner_app_data_dirs(dirs, runner_name, false).await {
@@ -3421,9 +3406,10 @@ pub(crate) async fn reap_runner_instance_state(
     reap_runner_id_keyed_state(dirs, runner_id).await;
 }
 
-/// The id-keyed half of [`reap_runner_instance_state`]: stop the orphaned
-/// embedded-PG cluster in the runner's instance root, then remove that root
-/// (which holds its copy of the pairing). Touches nothing keyed by the runner's
+/// The id-keyed half of [`reap_runner_instance_state`]: remove the isolated
+/// WebView2 profile (Windows), stop the orphaned embedded-PG cluster in the
+/// runner's instance root, then remove that root (which holds its copy of the
+/// pairing). Touches nothing keyed by the runner's
 /// NAME — the `instance-<name>` app-data trees are shared by any runner whose
 /// sanitized name collides, so a teardown that cannot prove the name is its
 /// own (a refused spawn-named) reaps only this.
@@ -3431,6 +3417,22 @@ pub(crate) async fn reap_runner_id_keyed_state(
     dirs: &crate::config::AmbientUserDirs,
     runner_id: &str,
 ) {
+    #[cfg(windows)]
+    {
+        // The legacy per-runner WebView2 folder is keyed by the runner ID, so
+        // it belongs to this half: a refused spawn-named that reaps only its
+        // id-keyed state must not strand it. It is resolved by qontinui-types
+        // from `%LOCALAPPDATA%`, not through `dirs`, so only a supervisor on
+        // the platform's per-user dirs removes it.
+        if *dirs == crate::config::AmbientUserDirs::Read {
+            if let Err(e) = remove_webview2_user_data_folder(runner_id, false).await {
+                warn!(
+                    "Failed to remove WebView2 data folder for runner '{}': {}",
+                    runner_id, e
+                );
+            }
+        }
+    }
     if let Some(root) = InstanceRoot::for_runner(dirs, runner_id) {
         let _ = stop_orphaned_embedded_pg(runner_id, &root).await;
     }

@@ -6837,46 +6837,213 @@ async fn spawn_named_with_a_missing_profile_is_refused_and_leaves_nothing() {
     );
 }
 
-/// A refused spawn-named reaps only its OWN id-keyed state: the
-/// `instance-<name>` app-data trees of a live runner with the same name
-/// (spawn-named does not enforce unique names) survive the teardown.
+/// The `instance-<sanitized>` app-data trees a runner with that (already
+/// sanitized) name owns, spelled out from the runner's known layout, each
+/// planted with a `live` marker.
+fn plant_instance_trees(
+    dirs: &crate::config::AmbientUserDirs,
+    sanitized: &str,
+) -> Vec<std::path::PathBuf> {
+    let sub = format!("instance-{sanitized}");
+    let local = dirs.data_local_dir().expect("At has a data-local dir");
+    let trees = vec![
+        local.join("qontinui-runner").join("dev-logs").join(&sub),
+        local.join("qontinui-runner").join(&sub),
+        local.join("com.qontinui.runner").join(&sub),
+        dirs.config_dir()
+            .expect("At has a config dir")
+            .join("com.qontinui.runner")
+            .join(&sub),
+        dirs.data_dir()
+            .expect("At has a data dir")
+            .join("qontinui-runner")
+            .join("restate")
+            .join("data")
+            .join(&sub),
+    ];
+    for tree in &trees {
+        std::fs::create_dir_all(tree).expect("mkdir app-data tree");
+        std::fs::write(tree.join("marker"), b"live").expect("write marker");
+    }
+    trees
+}
+
+/// A refused spawn-named reaps ALL of its own state, its `instance-<name>`
+/// app-data trees (its dev logs) included: names are refused on collision
+/// under the reservation lock, so no other registered runner shares them.
+/// Before that refusal a refused spawn-named could reap only its id-keyed
+/// state and left its own logs tree behind.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_spawn_named_keeps_a_same_named_runners_app_data() {
-    // The `instance-<name>` app-data trees a live runner named `paired-state`
-    // owns, spelled out from the runner's known layout (name already
-    // sanitizer-clean), each with a marker.
-    let plant = |dirs: &crate::config::AmbientUserDirs| {
-        let sub = "instance-paired-state";
-        let local = dirs.data_local_dir().expect("At has a data-local dir");
-        let trees = vec![
-            local.join("qontinui-runner").join("dev-logs").join(sub),
-            local.join("qontinui-runner").join(sub),
-            local.join("com.qontinui.runner").join(sub),
-            dirs.config_dir()
-                .expect("At has a config dir")
-                .join("com.qontinui.runner")
-                .join(sub),
-            dirs.data_dir()
-                .expect("At has a data dir")
-                .join("qontinui-runner")
-                .join("restate")
-                .join("data")
-                .join(sub),
-        ];
-        for tree in &trees {
-            std::fs::create_dir_all(tree).expect("mkdir app-data tree");
-            std::fs::write(tree.join("marker"), b"live").expect("write marker");
-        }
-        trees
-    };
+async fn a_refused_spawn_named_reaps_its_own_app_data() {
+    let plant = |dirs: &crate::config::AmbientUserDirs| plant_instance_trees(dirs, "paired-state");
     let (_, trees, _root) = spawn_named_over_a_paired_primary(serde_json::json!({}), plant).await;
     assert!(!trees.is_empty());
+    for tree in &trees {
+        assert!(
+            !tree.exists(),
+            "a refused spawn-named left its own app data at {tree:?}"
+        );
+    }
+}
+
+/// Register a stopped named runner called `name` directly in the registry,
+/// as a settings row loaded at startup would be.
+async fn register_named(state: &crate::state::SharedState, id: &str, name: &str) {
+    let mut runner = crate::config::RunnerConfig::default_primary();
+    runner.id = id.to_string();
+    runner.name = name.to_string();
+    runner.port = crate::test_ports::unheld_port();
+    runner.kind = super::RunnerKind::Named {
+        name: name.to_string(),
+    };
+    let managed = Arc::new(crate::state::ManagedRunner::new(runner, false));
+    state.runners.write().await.insert(id.to_string(), managed);
+}
+
+/// A second spawn-named whose name collides with a registered runner's —
+/// the same name, one the sanitizer folds to it (`a b` after `a_b`), or one
+/// differing only in case (`Foo` after `foo`) — answers 409 `name_collision`
+/// naming the holder, reserves nothing, mints no dev-action, and leaves the
+/// first runner's `instance-<name>` tree in place.
+#[tokio::test]
+async fn spawn_named_refuses_a_colliding_name_and_keeps_the_first_runners_tree() {
+    for (first, second, sanitized) in [
+        ("held", "held", "held"),
+        ("a_b", "a b", "a_b"),
+        ("foo", "Foo", "foo"),
+    ] {
+        let (state, _root) = state_over_an_empty_runner_tree();
+        let dirs = state.config.ambient_user_dirs.clone();
+        register_named(&state, "named-9877-first", first).await;
+        let trees = plant_instance_trees(&dirs, sanitized);
+        let mut before: Vec<String> = state.runners.read().await.keys().cloned().collect();
+        before.sort();
+        let request: super::SpawnNamedRequest = serde_json::from_value(serde_json::json!({
+            "name": second,
+            "rebuild": false,
+            "port": crate::test_ports::unheld_port(),
+        }))
+        .expect("a spawn-named body");
+        let resp = super::spawn_named(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+            axum::Json(request),
+        )
+        .await;
+        let (status, body) = match resp {
+            Ok(resp) => json_body(resp).await,
+            Err(err) => json_body(axum::response::IntoResponse::into_response(err)).await,
+        };
+        assert_eq!(status, 409, "{first} then {second}: {body}");
+        assert_eq!(
+            body["error"], "name_collision",
+            "{first} then {second}: {body}"
+        );
+        assert_eq!(body["existing_id"], "named-9877-first", "{body}");
+        assert_eq!(body["sanitized_name"], sanitized_of(second), "{body}");
+        let mut ids: Vec<String> = state.runners.read().await.keys().cloned().collect();
+        ids.sort();
+        assert_eq!(
+            ids, before,
+            "{first} then {second}: the refused spawn reserved a runner"
+        );
+        assert!(
+            state.dev_actions.read().await.recent(10).is_empty(),
+            "{first} then {second}: a refused name minted a dev-action"
+        );
+        for tree in &trees {
+            assert_eq!(
+                std::fs::read(tree.join("marker")).ok().as_deref(),
+                Some(&b"live"[..]),
+                "{first} then {second}: the first runner's app data at {tree:?} is gone"
+            );
+        }
+    }
+}
+
+fn sanitized_of(name: &str) -> String {
+    crate::process::sanitize_instance_name(name)
+}
+
+/// `POST /runners` refuses a name that collides with a registered runner's
+/// the same way: 409 `name_collision`, and nothing registered.
+#[tokio::test]
+async fn add_runner_refuses_a_colliding_name() {
+    let (state, _root) = state_over_an_empty_runner_tree();
+    register_named(&state, "named-9877-first", "foo").await;
+    let before = state.runners.read().await.len();
+    let request: super::AddRunnerRequest = serde_json::from_value(serde_json::json!({
+        "name": "Foo",
+        "port": crate::test_ports::unheld_port(),
+    }))
+    .expect("an add-runner body");
+    let err =
+        match super::add_runner(axum::extract::State(state.clone()), axum::Json(request)).await {
+            Ok(_) => panic!("POST /runners registered a colliding name"),
+            Err(err) => err,
+        };
+    let (status, body) = json_body(axum::response::IntoResponse::into_response(err)).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "name_collision", "{body}");
+    assert_eq!(body["existing_id"], "named-9877-first", "{body}");
+    assert_eq!(
+        state.runners.read().await.len(),
+        before,
+        "a refused name registered a runner"
+    );
+}
+
+/// A settings file written before names were refused on collision can hold
+/// two runners that share one `instance-<name>` tree. Removing one of them
+/// reaps only its id-keyed state, so the other's tree survives; removing the
+/// last of them reaps the tree.
+#[tokio::test]
+async fn remove_runner_keeps_a_legacy_colliding_peers_tree() {
+    let (state, _root) = state_over_an_empty_runner_tree();
+    let dirs = state.config.ambient_user_dirs.clone();
+    register_named(&state, "named-9877-a", "a_b").await;
+    register_named(&state, "named-9878-b", "a b").await;
+    let pairs = crate::state::warn_colliding_runner_names(&[
+        state
+            .get_runner("named-9877-a")
+            .await
+            .unwrap()
+            .config
+            .clone(),
+        state
+            .get_runner("named-9878-b")
+            .await
+            .unwrap()
+            .config
+            .clone(),
+    ]);
+    assert_eq!(pairs.len(), 1, "the startup warning names the pair");
+    let trees = plant_instance_trees(&dirs, "a_b");
+
+    let remove = |id: &'static str| {
+        super::remove_runner(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(id.to_string()),
+        )
+    };
+    if remove("named-9877-a").await.is_err() {
+        panic!("DELETE of a stopped runner failed");
+    }
     for tree in &trees {
         assert_eq!(
             std::fs::read(tree.join("marker")).ok().as_deref(),
             Some(&b"live"[..]),
-            "a refused spawn-named deleted another runner's app data at {tree:?}"
+            "DELETE of one colliding runner removed the other's app data at {tree:?}"
+        );
+    }
+    if remove("named-9878-b").await.is_err() {
+        panic!("DELETE of a stopped runner failed");
+    }
+    for tree in &trees {
+        assert!(
+            !tree.exists(),
+            "DELETE of the last runner on the name left its app data at {tree:?}"
         );
     }
 }

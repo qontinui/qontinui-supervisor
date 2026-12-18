@@ -2026,6 +2026,7 @@ impl SupervisorState {
             ));
             runners_map.insert(rc.id.clone(), managed);
         }
+        warn_colliding_runner_names(&config.runners);
 
         let build_pool = BuildPool::new(&config);
         let boot_id = load_or_create_boot_id(&config.ambient_user_dirs);
@@ -2572,6 +2573,37 @@ fn persist_one_target_estimate(
             },
         );
     }
+}
+
+/// Warn once per pair of persisted runners whose names collide
+/// ([`crate::process::instance_name_collision_key`]). Registration refuses
+/// such a name now, but a settings file written before that can already hold
+/// a colliding pair; they share one `instance-<name>` app-data tree, and
+/// `DELETE /runners/{id}` on either reaps only its id-keyed state while the
+/// other is registered. Returns the pairs, for the test.
+pub(crate) fn warn_colliding_runner_names(
+    runners: &[crate::config::RunnerConfig],
+) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for (i, a) in runners.iter().enumerate() {
+        let key = crate::process::instance_name_collision_key(&a.name);
+        for b in &runners[i + 1..] {
+            if crate::process::instance_name_collision_key(&b.name) == key {
+                tracing::warn!(
+                    "Persisted runners '{}' (name '{}') and '{}' (name '{}') collide: both use \
+                     the app-data tree 'instance-{}' (dev logs, terminal sessions, Restate \
+                     journal). Remove one; a new registration with this name is refused.",
+                    a.id,
+                    a.name,
+                    b.id,
+                    b.name,
+                    crate::process::sanitize_instance_name(&a.name)
+                );
+                pairs.push((a.id.clone(), b.id.clone()));
+            }
+        }
+    }
+    pairs
 }
 
 #[cfg(test)]

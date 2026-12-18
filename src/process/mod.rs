@@ -302,6 +302,17 @@ pub(crate) fn sanitize_instance_name(runner_name: &str) -> String {
         .collect()
 }
 
+/// The key two runner names collide on: [`sanitize_instance_name`], then
+/// ASCII-lowercased. Two runners whose names share it share one
+/// `instance-<name>` app-data tree on a case-folding filesystem (Windows,
+/// macOS default), and on every filesystem when the names differ only in
+/// characters the sanitizer folds (`a b` and `a_b`). Registration refuses a
+/// name whose key a registered runner already holds
+/// (`routes::runners::refuse_colliding_runner_name`, `settings::add_runner`).
+pub(crate) fn instance_name_collision_key(runner_name: &str) -> String {
+    sanitize_instance_name(runner_name).to_ascii_lowercase()
+}
+
 /// Every base location under which `qontinui-runner`'s `instance::scope_path()`
 /// helper may have written an `instance-<sanitized_name>` per-instance tree —
 /// dev logs, macros/ai-workflows, prompts/playwright/contexts, and the Restate

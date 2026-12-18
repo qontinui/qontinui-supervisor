@@ -909,6 +909,35 @@ pub async fn runners_by_unit(
     Ok(Json(json!(result)))
 }
 
+/// Refuse `name` when a registered runner's name collides with it — the same
+/// [`crate::process::instance_name_collision_key`] (sanitized, then
+/// case-folded) — because the two would share one `instance-<name>` app-data
+/// tree: dev logs, the terminal-session registry, the Restate journal, macros
+/// and prompts. Both registration routes call it under the registry write lock
+/// that also inserts the new entry, so two concurrent registrations cannot
+/// both pass, and a refused one has reserved nothing.
+pub(crate) fn refuse_colliding_runner_name(
+    runners: &std::collections::HashMap<String, Arc<ManagedRunner>>,
+    name: &str,
+) -> Result<(), SupervisorError> {
+    let key = crate::process::instance_name_collision_key(name);
+    let mut holders: Vec<&String> = runners
+        .iter()
+        .filter(|(_, r)| crate::process::instance_name_collision_key(&r.config.name) == key)
+        .map(|(id, _)| id)
+        .collect();
+    // Deterministic when a legacy settings file already holds a colliding pair.
+    holders.sort();
+    match holders.first() {
+        Some(existing_id) => Err(SupervisorError::RunnerNameCollision {
+            name: name.to_string(),
+            sanitized: crate::process::sanitize_instance_name(name),
+            existing_id: (*existing_id).clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// POST /runners — add a new runner config.
 pub async fn add_runner(
     State(state): State<SharedState>,
@@ -944,6 +973,7 @@ pub async fn add_runner(
     // allocation is race-free against concurrent registrations.
     let runner_config = {
         let mut runners = state.runners.write().await;
+        refuse_colliding_runner_name(&runners, &name)?;
         for existing in runners.values() {
             if existing.config.port == body.port {
                 return Err(SupervisorError::Validation(format!(
@@ -997,7 +1027,12 @@ pub async fn add_runner(
 
     // Persist to settings
     let path = settings::settings_path(&state.config);
-    settings::add_runner(&path, &runner_config);
+    if let Err(e) = settings::add_runner(&path, &runner_config) {
+        // A persisted row the registry does not hold collides with this name.
+        // Nothing has started, so dropping the entry undoes the registration.
+        state.runners.write().await.remove(&id);
+        return Err(e);
+    }
 
     state
         .logs
@@ -1065,10 +1100,17 @@ pub async fn remove_runner(
         crate::process::stopped_cache::insert_and_evict(&mut cache, snapshot);
     }
 
-    {
+    // A settings file written before names were refused on collision can
+    // hold two runners that share this one's `instance-<name>` app-data tree.
+    // Decided under the same lock as the removal.
+    let name_shared = {
         let mut runners = state.runners.write().await;
         runners.remove(&id);
-    }
+        let key = crate::process::instance_name_collision_key(&name);
+        runners
+            .values()
+            .any(|r| crate::process::instance_name_collision_key(&r.config.name) == key)
+    };
 
     let path = settings::settings_path(&state.config);
     settings::remove_runner(&path, &id);
@@ -1077,8 +1119,21 @@ pub async fn remove_runner(
     // profile, `instance-<name>` app-data trees (keyed off the name, which is
     // what the runner received as `QONTINUI_INSTANCE_NAME`), and the instance
     // config dir with its copy of the pairing. Primary runners are never
-    // reached here (the is_primary check above returns early).
-    manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
+    // reached here (the is_primary check above returns early). When another
+    // registered runner shares the name's tree, only the id-keyed half is
+    // this runner's to remove.
+    if name_shared {
+        warn!(
+            "Removing runner '{}' without its 'instance-{}' app-data trees: another registered \
+             runner's name collides with '{}' and shares them",
+            id,
+            crate::process::sanitize_instance_name(&name),
+            name
+        );
+        manager::reap_runner_id_keyed_state(&state.config.ambient_user_dirs, &id).await;
+    } else {
+        manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
+    }
 
     // Clean up the per-runner exe copy (its whole directory, sidecars
     // included) for temp runners to prevent disk bloat.
@@ -6529,6 +6584,9 @@ pub async fn spawn_named(
     // `spawn_test` for why this matters.
     let (id, port, managed) = {
         let mut runners = state.runners.write().await;
+        // Before anything is reserved: a refused name mints no placeholder,
+        // no dev-action and nothing to reap.
+        refuse_colliding_runner_name(&runners, &name)?;
         let used_ports: std::collections::HashSet<u16> =
             runners.values().map(|r| r.config.port).collect();
         let port = match body.port {
@@ -6895,20 +6953,30 @@ async fn spawn_named_inner(
     {
         // As at spawn-test: the instance dir the paired-state copy just
         // populated holds a copy of the operator's credential store, and the
-        // instance-dir reaper only visits registered runners, so remove it.
-        if let Some(dest) =
-            crate::process::instance_config_dir(&state.config.ambient_user_dirs, &id)
-        {
-            let _ = std::fs::remove_dir_all(&dest);
-        }
+        // instance-dir reaper only visits registered runners, so reap it. The
+        // name was refused on collision under the reservation lock, and this
+        // runner's placeholder has held it since, so the `instance-<name>`
+        // trees are this runner's own too.
+        manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
         let mut runners = state.runners.write().await;
         runners.remove(&id);
         return Err(e);
     }
 
-    // Persist to settings (named runners survive restarts)
+    // Persist to settings (named runners survive restarts). A persisted row
+    // the registry does not hold can still collide with the name; then tear
+    // the runner just started back down, as the frontend refusal below does.
     let settings_path = settings::settings_path(&state.config);
-    settings::add_runner(&settings_path, &managed.config);
+    if let Err(e) = settings::add_runner(&settings_path, &managed.config) {
+        let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
+        manager::reap_runner_id_keyed_state(&state.config.ambient_user_dirs, &id).await;
+        {
+            let mut runners = state.runners.write().await;
+            runners.remove(&id);
+        }
+        state.notify_health_change();
+        return Err(e);
+    }
 
     // If protected, persist the protection flag via settings
     if body.protected {
@@ -7043,11 +7111,11 @@ async fn spawn_named_inner(
         let _ = manager::stop_runner_by_id(&state, &id, true, manager::CloseIntent::Kill).await;
         // A named runner's stop keeps its instance state, and once it leaves
         // the registry nothing reaps it — so reap it here, or every refused
-        // spawn-named strands a copy of the operator's paired state. ID-keyed
-        // state ONLY: spawn-named does not enforce unique names, and the
-        // `instance-<name>` app-data trees may belong to a live runner whose
-        // (sanitized) name this one reuses.
-        manager::reap_runner_id_keyed_state(&state.config.ambient_user_dirs, &id).await;
+        // spawn-named strands a copy of the operator's paired state and its
+        // `instance-<name>` logs tree. All of it: the name was refused on
+        // collision under the reservation lock, and this runner's placeholder
+        // has held it since, so no other registered runner shares the tree.
+        manager::reap_runner_instance_state(&state.config.ambient_user_dirs, &id, &name).await;
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);

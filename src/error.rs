@@ -143,6 +143,27 @@ pub enum SupervisorError {
     )]
     PortHeldByLiveRunner { port: u16, pid: u32 },
 
+    /// A registration (`POST /runners/spawn-named`, `POST /runners`, or a
+    /// settings row) whose name collides with a registered runner's: both
+    /// names map to the same collision key
+    /// ([`crate::process::instance_name_collision_key`]), so both runners
+    /// would share one `instance-<sanitized>` app-data tree (dev logs, the
+    /// terminal-session registry, the Restate journal, macros, prompts).
+    /// Mapped to `409 CONFLICT` with a typed body, like
+    /// [`SupervisorError::PortHeldByLiveRunner`]: the request is well-formed,
+    /// the on-box state conflicts with it. Name refusals that are about the
+    /// request alone (empty, `primary`, `test-`) stay `Validation` / 400.
+    #[error(
+        "Runner name '{name}' collides with registered runner '{existing_id}': both map to the \
+         app-data tree 'instance-{sanitized}' (a name is sanitized to [A-Za-z0-9-_] and compared \
+         case-insensitively). Choose another name, or remove '{existing_id}' first."
+    )]
+    RunnerNameCollision {
+        name: String,
+        sanitized: String,
+        existing_id: String,
+    },
+
     #[error("Process error: {0}")]
     Process(String),
 
@@ -339,6 +360,21 @@ impl SupervisorError {
             return (StatusCode::CONFLICT, body);
         }
 
+        if let SupervisorError::RunnerNameCollision {
+            sanitized,
+            existing_id,
+            ..
+        } = self
+        {
+            let body = serde_json::json!({
+                "error": "name_collision",
+                "message": self.to_string(),
+                "existing_id": existing_id,
+                "sanitized_name": sanitized,
+            });
+            return (StatusCode::CONFLICT, body);
+        }
+
         if let SupervisorError::NoDisplay(message) = self {
             let body = serde_json::json!({
                 "error": "no_display",
@@ -367,6 +403,7 @@ impl SupervisorError {
             SupervisorError::UnverifiedExe(_) => StatusCode::CONFLICT,
             SupervisorError::RestartUnsafe(_) => StatusCode::CONFLICT,
             SupervisorError::PortHeldByLiveRunner { .. } => StatusCode::CONFLICT,
+            SupervisorError::RunnerNameCollision { .. } => StatusCode::CONFLICT,
             SupervisorError::RunnerApi(_) => StatusCode::BAD_GATEWAY,
             SupervisorError::BuildFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             SupervisorError::Process(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -429,6 +466,25 @@ mod tests {
         assert!(message.contains("port 9876"), "{message}");
         assert!(message.contains("PID 247696"), "{message}");
         assert!(body["recovery"].is_array());
+    }
+
+    /// `RunnerNameCollision` maps to 409 with a typed body naming the runner
+    /// that holds the name and the sanitized form both share.
+    #[test]
+    fn runner_name_collision_maps_to_conflict_with_a_typed_body() {
+        let err = SupervisorError::RunnerNameCollision {
+            name: "a b".to_string(),
+            sanitized: "a_b".to_string(),
+            existing_id: "named-9877-x".to_string(),
+        };
+        let (status, body) = err.to_status_body();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "name_collision");
+        assert_eq!(body["existing_id"], "named-9877-x");
+        assert_eq!(body["sanitized_name"], "a_b");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("'a b'"), "{message}");
+        assert!(message.contains("instance-a_b"), "{message}");
     }
 
     /// `SpawnContainerBusy` is a 503 queue answer like `BuildPoolFull`, with a

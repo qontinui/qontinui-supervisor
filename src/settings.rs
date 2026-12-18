@@ -355,10 +355,30 @@ fn migrate_settings(path: &Path) {
 // --- Runner CRUD helpers ---
 
 /// Add a runner config to persistent settings.
-pub fn add_runner(path: &Path, config: &RunnerConfig) {
+///
+/// Refuses ([`crate::error::SupervisorError::RunnerNameCollision`]) a config
+/// whose name collides with a persisted row's
+/// ([`crate::process::instance_name_collision_key`]) and writes nothing: two
+/// such rows would come back at the next supervisor start as two runners
+/// sharing one `instance-<name>` app-data tree. A row with the same id is not
+/// a collision with itself.
+pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error::SupervisorError> {
     let mut settings = load_settings(path);
+    let key = crate::process::instance_name_collision_key(&config.name);
+    if let Some(existing) = settings
+        .runners
+        .iter()
+        .find(|r| r.id != config.id && crate::process::instance_name_collision_key(&r.name) == key)
+    {
+        return Err(crate::error::SupervisorError::RunnerNameCollision {
+            name: config.name.clone(),
+            sanitized: crate::process::sanitize_instance_name(&config.name),
+            existing_id: existing.id.clone(),
+        });
+    }
     settings.runners.push(config.clone());
     save_settings(path, &settings);
+    Ok(())
 }
 
 /// Remove a runner config by ID from persistent settings.
@@ -390,6 +410,47 @@ mod tests {
     fn read_value(path: &Path) -> serde_json::Value {
         let s = std::fs::read_to_string(path).unwrap();
         serde_json::from_str(&s).unwrap()
+    }
+
+    fn named_config(id: &str, name: &str, port: u16) -> RunnerConfig {
+        let mut config = RunnerConfig::default_primary();
+        config.id = id.to_string();
+        config.name = name.to_string();
+        config.port = port;
+        config.kind = qontinui_types::wire::runner_kind::RunnerKind::Named {
+            name: name.to_string(),
+        };
+        config
+    }
+
+    /// A second row whose name collides with a persisted one (the same name,
+    /// one the sanitizer folds to it, or one differing only in case) is
+    /// refused and nothing is written: the file still holds exactly one row.
+    #[test]
+    fn add_runner_refuses_a_colliding_name_and_leaves_one_row() {
+        for (first, second) in [("foo", "foo"), ("a_b", "a b"), ("foo", "Foo")] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("supervisor-settings.json");
+            add_runner(&path, &named_config("named-9877-a", first, 9877))
+                .expect("the first row is accepted");
+            let err = add_runner(&path, &named_config("named-9878-b", second, 9878))
+                .expect_err("a colliding second row must be refused");
+            match err {
+                crate::error::SupervisorError::RunnerNameCollision { existing_id, .. } => {
+                    assert_eq!(existing_id, "named-9877-a", "{first} / {second}")
+                }
+                other => panic!("{first} / {second}: wrong refusal {other:?}"),
+            }
+            let rows = load_settings(&path).runners;
+            assert_eq!(rows.len(), 1, "{first} / {second}: {rows:?}");
+            assert_eq!(rows[0].id, "named-9877-a");
+        }
+        // A name that does not collide is accepted beside it.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("supervisor-settings.json");
+        add_runner(&path, &named_config("named-9877-a", "foo", 9877)).unwrap();
+        add_runner(&path, &named_config("named-9878-b", "foo-2", 9878)).unwrap();
+        assert_eq!(load_settings(&path).runners.len(), 2);
     }
 
     #[test]
