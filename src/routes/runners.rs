@@ -1061,10 +1061,22 @@ pub async fn add_runner(
 }
 
 /// DELETE /runners/{id} — remove a runner config (must be stopped).
+///
+/// The teardown runs on its own task (`manager::run_detached`): once it has
+/// removed the settings row it must reach the registry removal, so a client
+/// hanging up mid-reap cannot leave a registered, startable runner with no row
+/// and a half-reaped instance root.
 pub async fn remove_runner(
     State(state): State<SharedState>,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, SupervisorError> {
+) -> Result<Json<serde_json::Value>, SupervisorError> {
+    manager::run_detached(remove_runner_detached(state, id)).await
+}
+
+async fn remove_runner_detached(
+    state: SharedState,
+    id: String,
+) -> Result<Json<serde_json::Value>, SupervisorError> {
     let managed = state
         .get_runner(&id)
         .await
@@ -1094,21 +1106,6 @@ pub async fn remove_runner(
 
     let name = managed.config.name.clone();
 
-    // Preserve logs in the stopped-runners cache before dropping the
-    // ManagedRunner so post-mortem debugging still works via
-    // `?include_stopped=true` on the logs endpoint.
-    {
-        let snapshot = crate::process::stopped_cache::snapshot_from_managed(
-            &state.config.ambient_user_dirs,
-            managed.as_ref(),
-            None,
-            crate::process::stopped_cache::StopReason::GracefulStop,
-        )
-        .await;
-        let mut cache = state.stopped_runners.write().await;
-        crate::process::stopped_cache::insert_and_evict(&mut cache, snapshot);
-    }
-
     // The settings row goes first, before the reap: a failed removal then
     // returns with nothing reaped and the runner intact and registered (a row
     // that outlived its entry would refuse this name only after a later
@@ -1121,6 +1118,22 @@ pub async fn remove_runner(
                 "Runner '{id}' was not removed: its settings row could not be removed ({e})"
             )));
         }
+    }
+
+    // Preserve logs in the stopped-runners cache before dropping the
+    // ManagedRunner (and after the row is gone, so a refused DELETE leaves no
+    // stopped snapshot of a runner still registered) so post-mortem debugging still works via
+    // `?include_stopped=true` on the logs endpoint.
+    {
+        let snapshot = crate::process::stopped_cache::snapshot_from_managed(
+            &state.config.ambient_user_dirs,
+            managed.as_ref(),
+            None,
+            crate::process::stopped_cache::StopReason::GracefulStop,
+        )
+        .await;
+        let mut cache = state.stopped_runners.write().await;
+        crate::process::stopped_cache::insert_and_evict(&mut cache, snapshot);
     }
 
     // A settings file written before names were refused on collision can
@@ -1980,7 +1993,8 @@ pub async fn protect_runner(
 
     // Persist to settings FIRST — if this fails, runtime state stays unchanged (no TOCTOU).
     let settings_path = settings::settings_path(&state.config);
-    {
+    // A temp runner has no settings row, so the settings file is not its concern.
+    if !manager::is_temp_runner(&id) {
         let _rmw = settings::settings_rmw_lock();
         let mut settings = settings::load_settings_for_write(&settings_path).map_err(|e| {
             SupervisorError::Other(format!("Failed to persist protection setting: {e}"))
@@ -6632,7 +6646,9 @@ pub async fn spawn_named(
         // a row the registry does not hold, or an unreadable settings file,
         // would otherwise be found only by `settings::add_runner` after the
         // runner had booted into that row's `instance-<name>` tree. That
-        // post-start write stays the final authority.
+        // post-start write stays the final authority. A short blocking read of
+        // a small file under the registry lock, accepted so the check and the
+        // insert are one step.
         settings::refuse_persisted_name_collision(&settings::settings_path(&state.config), &name)?;
         let used_ports: std::collections::HashSet<u16> =
             runners.values().map(|r| r.config.port).collect();
@@ -6805,8 +6821,8 @@ async fn spawn_named_after_reservation(
 fn teardown_incomplete(id: &str, refusal: &str, stop: SupervisorError) -> SupervisorError {
     SupervisorError::Other(format!(
         "spawn-named '{id}' was refused after its start ({refusal}), and its teardown could not \
-         stop it ({stop}); nothing was reaped and it stays registered — stop it and DELETE \
-         /runners/{id}"
+         stop it ({stop}); nothing was reaped and it stays registered but NOT persisted, so a \
+         supervisor restart forgets it — stop it and DELETE /runners/{id}"
     ))
 }
 
