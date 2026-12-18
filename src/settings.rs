@@ -227,6 +227,32 @@ pub fn load_settings(path: &Path) -> PersistentSettings {
     }
 }
 
+/// Serializes every load-modify-save of the settings file in this process.
+/// Without it two writers interleave — a spawn-named's `add_runner` loads
+/// `[B]`, a `DELETE` of B saves `[]`, the spawn saves `[B, new]` — and a
+/// deleted row comes back, which the name-collision refusal then turns into a
+/// lasting 409 for B's name. Hold the guard from the load to the save, and
+/// never across an `.await`.
+pub(crate) fn settings_rmw_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SETTINGS_RMW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SETTINGS_RMW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`load_settings`] for a writer that must not mistake an unreadable file for
+/// an empty one: a missing file is the default, but a file that exists and
+/// does not read or parse is an error, so a save cannot overwrite every
+/// persisted row on the strength of a failed read.
+fn load_settings_for_write(path: &Path) -> Result<PersistentSettings, String> {
+    migrate_settings(path);
+    match std::fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str(&content).map_err(|e| format!("parse {:?}: {e}", path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistentSettings::default()),
+        Err(e) => Err(format!("read {:?}: {e}", path)),
+    }
+}
+
 pub fn save_settings(path: &Path, settings: &PersistentSettings) {
     if let Err(e) = try_save_settings(path, settings) {
         warn!("Failed to save settings: {}", e);
@@ -363,7 +389,13 @@ fn migrate_settings(path: &Path) {
 /// sharing one `instance-<name>` app-data tree. A row with the same id is not
 /// a collision with itself.
 pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error::SupervisorError> {
-    let mut settings = load_settings(path);
+    let _rmw = settings_rmw_lock();
+    let mut settings = load_settings_for_write(path).map_err(|e| {
+        crate::error::SupervisorError::Other(format!(
+            "refusing to persist runner '{}': the settings file is unreadable ({e})",
+            config.id
+        ))
+    })?;
     let key = crate::process::instance_name_collision_key(&config.name);
     if let Some(existing) = settings.runners.iter().find(|r| {
         r.id != config.id
@@ -387,6 +419,7 @@ pub fn add_runner(path: &Path, config: &RunnerConfig) -> Result<(), crate::error
 
 /// Remove a runner config by ID from persistent settings.
 pub fn remove_runner(path: &Path, id: &str) {
+    let _rmw = settings_rmw_lock();
     let mut settings = load_settings(path);
     settings.runners.retain(|r| r.id != id);
     save_settings(path, &settings);
@@ -395,6 +428,7 @@ pub fn remove_runner(path: &Path, id: &str) {
 /// Update a runner config by ID in persistent settings.
 #[allow(dead_code)]
 pub fn update_runner(path: &Path, config: &RunnerConfig) {
+    let _rmw = settings_rmw_lock();
     let mut settings = load_settings(path);
     if let Some(existing) = settings.runners.iter_mut().find(|r| r.id == config.id) {
         *existing = config.clone();
@@ -425,6 +459,61 @@ mod tests {
             name: name.to_string(),
         };
         config
+    }
+
+    /// Concurrent adds and removes do not lose or resurrect a row: every
+    /// load-modify-save holds `settings_rmw_lock`. Unserialized, a remove's
+    /// save lands between an add's load and save and the removed row returns.
+    #[test]
+    fn concurrent_settings_writers_neither_lose_nor_resurrect_a_row() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("supervisor-settings.json");
+        for i in 0..16u16 {
+            add_runner(
+                &path,
+                &named_config(&format!("old-{i}"), &format!("old-{i}"), 9000 + i),
+            )
+            .expect("seed row");
+        }
+        std::thread::scope(|scope| {
+            for i in 0..16u16 {
+                let path = &path;
+                scope.spawn(move || remove_runner(path, &format!("old-{i}")));
+                scope.spawn(move || {
+                    add_runner(
+                        path,
+                        &named_config(&format!("new-{i}"), &format!("new-{i}"), 9100 + i),
+                    )
+                    .expect("a distinct name is accepted")
+                });
+            }
+        });
+        let mut ids: Vec<String> = load_settings(&path)
+            .runners
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        let mut want: Vec<String> = (0..16).map(|i| format!("new-{i}")).collect();
+        want.sort();
+        assert_eq!(ids, want);
+    }
+
+    /// A settings file that exists and does not parse is not read as empty:
+    /// the add is refused and the file is left as it was, instead of being
+    /// overwritten with one row.
+    #[test]
+    fn add_runner_refuses_an_unparseable_settings_file_and_leaves_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("supervisor-settings.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let err = add_runner(&path, &named_config("named-9877-a", "a", 9877))
+            .expect_err("an unreadable file must refuse the write");
+        assert!(
+            matches!(err, crate::error::SupervisorError::Other(_)),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
     }
 
     /// A second row whose name collides with a persisted one (the same name,

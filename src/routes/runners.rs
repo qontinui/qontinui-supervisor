@@ -1026,7 +1026,9 @@ pub async fn add_runner(
 
         // External runners are never crash-auto-restarted (the supervisor
         // has no spawn provenance for them) — watchdog defaults off.
-        // Persist before the insert, still under the lock: a persisted row the
+        // Persist before the insert, still under the lock (a short blocking
+        // write of a small file; the lock is what makes the check and the
+        // insert one step): a persisted row the
         // registry does not hold can collide with this name, and refusing here
         // leaves nothing to roll back — no entry another registration could be
         // refused against in the meantime.
@@ -1969,13 +1971,16 @@ pub async fn protect_runner(
 
     // Persist to settings FIRST — if this fails, runtime state stays unchanged (no TOCTOU).
     let settings_path = settings::settings_path(&state.config);
-    let mut settings = settings::load_settings(&settings_path);
-    if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
-        cfg.protected = body.protected;
-        if let Err(e) = settings::try_save_settings(&settings_path, &settings) {
-            return Err(SupervisorError::Other(format!(
-                "Failed to persist protection setting: {e}"
-            )));
+    {
+        let _rmw = settings::settings_rmw_lock();
+        let mut settings = settings::load_settings(&settings_path);
+        if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
+            cfg.protected = body.protected;
+            if let Err(e) = settings::try_save_settings(&settings_path, &settings) {
+                return Err(SupervisorError::Other(format!(
+                    "Failed to persist protection setting: {e}"
+                )));
+            }
         }
     }
 
@@ -7024,10 +7029,13 @@ async fn spawn_named_inner(
 
     // If protected, persist the protection flag via settings
     if body.protected {
-        let mut settings = settings::load_settings(&settings_path);
-        if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
-            cfg.protected = true;
-            let _ = settings::try_save_settings(&settings_path, &settings);
+        {
+            let _rmw = settings::settings_rmw_lock();
+            let mut settings = settings::load_settings(&settings_path);
+            if let Some(cfg) = settings.runners.iter_mut().find(|r| r.id == id) {
+                cfg.protected = true;
+                let _ = settings::try_save_settings(&settings_path, &settings);
+            }
         }
         // Update runtime protection flag
         if let Some(managed) = state.get_runner(&id).await {
@@ -7165,12 +7173,14 @@ async fn spawn_named_inner(
             &preexisting_name_dirs,
         )
         .await;
+        // The row first, as `DELETE` does: the entry holds the name until both
+        // are gone.
+        let settings_path = settings::settings_path(&state.config);
+        settings::remove_runner(&settings_path, &id);
         {
             let mut runners = state.runners.write().await;
             runners.remove(&id);
         }
-        let settings_path = settings::settings_path(&state.config);
-        settings::remove_runner(&settings_path, &id);
         state.notify_health_change();
         return Ok((
             axum::http::StatusCode::SERVICE_UNAVAILABLE,

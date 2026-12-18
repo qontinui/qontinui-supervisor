@@ -319,6 +319,8 @@ pub(crate) fn instance_name_collision_key(runner_name: &str) -> String {
 /// Linux. Narrower than [`instance_name_collision_key`], which refuses a
 /// registration conservatively; a teardown deciding whether a tree is shared
 /// needs the exact answer, or a case-only legacy pair strands a tree on Linux.
+/// It assumes each platform's default filesystem: a case-folding Linux mount
+/// or a case-sensitive APFS volume is read wrongly.
 pub(crate) fn instance_trees_shared(a: &str, b: &str) -> bool {
     let (a, b) = (sanitize_instance_name(a), sanitize_instance_name(b));
     if cfg!(target_os = "linux") {

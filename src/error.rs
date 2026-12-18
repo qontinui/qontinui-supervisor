@@ -158,7 +158,9 @@ pub enum SupervisorError {
          in the supervisor's settings): the two are treated as the same name, because they \
          would share the app-data tree 'instance-{sanitized}' (a name is sanitized to \
          [A-Za-z0-9-_]; names are also compared case-insensitively, since they share it on a \
-         case-insensitive filesystem). Choose another name, or remove '{existing_id}' first."
+         case-insensitive filesystem). Choose another name, or remove '{existing_id}' first \
+         (DELETE /runners/{existing_id} when it is registered; a row only in the settings \
+         file is removed there)."
     )]
     RunnerNameCollision {
         name: String,
