@@ -262,7 +262,7 @@ jobs:
           # shellcheck source=/dev/null
           . .github/scripts/ci-cache-slot.sh
           ci_cache_slot_select --root "$pool_home/.cache/qontinui-supervisor-ci" \
-            --budget-gib 40 --entry-bound-gib 40 --floor-gib 60 --entry target
+            --budget-gib 40 --entry-bound-gib 40 --floor-gib 60 --entry target-v2
           state="$CI_CACHE_STATE_DIR"
           job_home="$RUNNER_TEMP/home"
           mkdir -p "$job_home" "$RUNNER_TEMP/tmp"
@@ -277,6 +277,18 @@ jobs:
             fi
           else
             echo "the slot has no old rustup home: $state/rustup"
+          fi
+          # `target`, the entry of the workflow versions that built in it
+          # without ci-target-sources.py (below). A job of such a version may
+          # still make it again; it never writes to `target-v2`.
+          if [ -d "$state/target" ] && [ ! -L "$state/target" ]; then
+            chmod -R u+rwX -- "${state:?}/target" 2>/dev/null || true
+            if rm -rf -- "${state:?}/target"; then
+              echo "removed the slot's retired target: $state/target"
+            else
+              # Nothing reads it, so a leftover must not fail the job.
+              echo "::warning title=retired target not removed::$state/target"
+            fi
           fi
 
           budget_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -351,9 +363,29 @@ jobs:
       # `cargo +<toolchain>`. Its `toolchain-store` annotation on the check run
       # says which entry the job used and whether it installed it.
       - name: Rust toolchain
-        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
+        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@70f745067221b85c21856ebed5e8f8e95f12144b
         with:
           components: rustfmt, clippy
+
+      - name: Shared target source tests
+        shell: bash
+        run: bash .github/scripts/ci-target-sources-test.sh
+
+      # cargo compares file times, not contents, and every registration of the
+      # account builds in the slot's target from its own checkout. Without this
+      # step a job could run a build script that another checkout compiled from
+      # different code. Only this checkout needs it: the ../qontinui-schemas
+      # path crates, and this crate's lib, bin and test units, are hashed with
+      # the path crates' absolute path, so each checkout builds its own. This
+      # crate's build script and that script's output are shared. The script's
+      # docstring has the mechanism; it is an unchanged copy from
+      # qontinui-schemas, so the rust-ci.yml it names is this file here. Before
+      # the first cargo command that uses ./target, after the toolchain is on
+      # PATH.
+      - name: "Self-hosted: rebuild what the shared target was built from differently"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: python3 -I -B .github/scripts/ci-target-sources.py target
 
       # The pinned schemas commit must be ON schemas main, and Cargo.lock must
       # match the tree it pins (plan 2026-08-31-schemas-releases-strand-consumer-cargo-locks
@@ -1136,7 +1168,7 @@ jobs:
           # shellcheck source=/dev/null
           . .github/scripts/ci-cache-slot.sh
           ci_cache_slot_select --root "$pool_home/.cache/qontinui-supervisor-ci" \
-            --budget-gib 40 --entry-bound-gib 40 --floor-gib 60 --entry target
+            --budget-gib 40 --entry-bound-gib 40 --floor-gib 60 --entry target-v2
           state="$CI_CACHE_STATE_DIR"
           job_home="$RUNNER_TEMP/home"
           mkdir -p "$job_home" "$RUNNER_TEMP/tmp"
@@ -1151,6 +1183,18 @@ jobs:
             fi
           else
             echo "the slot has no old rustup home: $state/rustup"
+          fi
+          # `target`, the entry of the workflow versions that built in it
+          # without ci-target-sources.py (below). A job of such a version may
+          # still make it again; it never writes to `target-v2`.
+          if [ -d "$state/target" ] && [ ! -L "$state/target" ]; then
+            chmod -R u+rwX -- "${state:?}/target" 2>/dev/null || true
+            if rm -rf -- "${state:?}/target"; then
+              echo "removed the slot's retired target: $state/target"
+            else
+              # Nothing reads it, so a leftover must not fail the job.
+              echo "::warning title=retired target not removed::$state/target"
+            fi
           fi
 
           budget_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -1211,9 +1255,25 @@ jobs:
       # From the toolchain store, as in Rust Check. This job needs no rustfmt or
       # clippy; it asks for them so that both jobs share one store entry.
       - name: Rust toolchain
-        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
+        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@70f745067221b85c21856ebed5e8f8e95f12144b
         with:
           components: rustfmt, clippy
+
+      # cargo compares file times, not contents, and every registration of the
+      # account builds in the slot's target from its own checkout. Without this
+      # step a job could run a build script that another checkout compiled from
+      # different code. Only this checkout needs it: the ../qontinui-schemas
+      # path crates, and this crate's lib, bin and test units, are hashed with
+      # the path crates' absolute path, so each checkout builds its own. This
+      # crate's build script and that script's output are shared. The script's
+      # docstring has the mechanism; it is an unchanged copy from
+      # qontinui-schemas, so the rust-ci.yml it names is this file here. Before
+      # the first cargo command that uses ./target, after the toolchain is on
+      # PATH.
+      - name: "Self-hosted: rebuild what the shared target was built from differently"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: python3 -I -B .github/scripts/ci-target-sources.py target
 
       # Hosted only, for the reasons on Rust Check's identical step.
       - name: Cache cargo dependencies
