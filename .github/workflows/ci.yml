@@ -1056,7 +1056,9 @@ jobs:
     if: ${{ !cancelled() }}
     # coord-pools: [self-hosted, Linux, X64, ram-16g] | [ubuntu-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SUPERVISOR_CI_LINUX_LANE == 'self-hosted' && '["self-hosted","Linux","X64","ram-16g"]') || (github.run_attempt == 1 && needs.route.outputs.labels) || '["ubuntu-latest"]') }}
-    timeout-minutes: 5
+    # 15-20 s on a hosted VM, 155-258 s on a busy self-hosted host. At 5 minutes
+    # it was cancelled there with nothing failing (runs 52003124159, 52005858974).
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
