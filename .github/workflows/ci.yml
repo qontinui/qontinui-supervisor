@@ -1348,6 +1348,12 @@ jobs:
     # coord-pools: [self-hosted, Linux, X64, ram-16g] | [ubuntu-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SUPERVISOR_CI_LINUX_LANE == 'self-hosted' && '["self-hosted","Linux","X64","ram-16g"]') || (github.run_attempt == 1 && needs.route.outputs.labels) || '["ubuntu-latest"]') }}
 
+    env:
+      # vitest defaults to nproc - 1 workers: 3 on the hosted 4-core VM, 127 on
+      # a nawa runner, whatever the job's `ram-*` class. Pin the hosted value on
+      # both lanes.
+      VITEST_MAX_WORKERS: 3
+
     defaults:
       run:
         working-directory: frontend
