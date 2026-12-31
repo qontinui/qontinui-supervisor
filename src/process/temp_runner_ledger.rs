@@ -27,11 +27,12 @@
 //!
 //! Every uncertainty here resolves to [`SweepVerdict::LeaveUnowned`]. An
 //! unreadable ledger, a missing record, a PID that does not match the recorded
-//! one, or a start time that says the PID was recycled all mean *leave it
-//! alone and say why*. The cost of a false negative is a leaked port that the
-//! next sweep re-examines; the cost of a false positive is killing someone
-//! else's live work with no log line naming the victim. Those are not
-//! symmetric.
+//! one, a start time that says the PID was recycled, or a start time missing on
+//! either side all mean *leave it alone and say why*. The cost of a false
+//! negative is a leaked port, which each sweep names again and which stays
+//! until someone stops the runner when its row has no start time; the cost of a
+//! false positive is killing someone else's live work with no log line naming
+//! the victim. Those are not symmetric.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -77,11 +78,12 @@ impl SweepVerdict {
 /// filesystem.
 ///
 /// `observed_start_secs` is the live process's start time, `None` when it could
-/// not be read. A `None` on **either** side skips the PID-reuse check rather
-/// than failing it: the check exists to catch a *proven* mismatch, and an
-/// unanswerable probe proves nothing. The `(port, pid)` match still has to
-/// hold, so an unknown start time never widens the kill set beyond PIDs this
-/// supervisor wrote down.
+/// not be read. A `None` on **either** side means the PID-reuse check cannot be
+/// made, and the listener is left alone. The `(port, pid)` match does not make
+/// up for it: once the number has been used again, `(port, pid)` names another
+/// process, so killing on it would widen the kill set to a stranger. The
+/// runner's own reclaim (`process_capture/orphan_state.rs`) refuses in the same
+/// case.
 pub fn classify_listener(
     pid: u32,
     port: u16,
@@ -107,16 +109,30 @@ pub fn classify_listener(
         };
     }
 
-    if let (Some(recorded), Some(observed)) = (record.start_time_secs, observed_start_secs) {
-        if recorded != observed {
+    let (recorded, observed) = match (record.start_time_secs, observed_start_secs) {
+        (Some(recorded), Some(observed)) => (recorded, observed),
+        (recorded, observed) => {
+            let missing = match (recorded, observed) {
+                (None, None) => "neither the spawn record nor the live process has a start time",
+                (None, _) => "the spawn record has no start time",
+                _ => "the live process's start time could not be read",
+            };
             return SweepVerdict::LeaveUnowned {
                 reason: format!(
-                    "PID {pid} on port {port} started at {observed}, but the runner this \
-                     supervisor spawned there started at {recorded} — the PID has been \
-                     recycled and this is a different process"
+                    "PID {pid} on port {port} matches a spawn record, but {missing} — whether \
+                     the PID has been recycled cannot be told, so it is left alone"
                 ),
             };
         }
+    };
+    if recorded != observed {
+        return SweepVerdict::LeaveUnowned {
+            reason: format!(
+                "PID {pid} on port {port} started at {observed}, but the runner this \
+                 supervisor spawned there started at {recorded} — the PID has been \
+                 recycled and this is a different process"
+            ),
+        };
     }
 
     SweepVerdict::Kill {
@@ -129,12 +145,26 @@ pub fn classify_listener(
 }
 
 /// The OS-reported start time of a live process, in seconds. `None` when the
-/// process is gone or sysinfo declines to answer.
+/// process is gone or sysinfo declines to answer. Opens and
+/// reads only this process, though sysinfo still lists the table to find it.
 pub fn process_start_time_secs(pid: u32) -> Option<u64> {
-    use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
-    let system =
-        System::new_with_specifics(RefreshKind::new().with_processes(ProcessRefreshKind::new()));
-    system.process(Pid::from_u32(pid)).map(|p| p.start_time())
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::new(),
+    );
+    system
+        .process(pid)
+        .and_then(|p| known_start_time(p.start_time()))
+}
+
+/// sysinfo answers 0 for a process it may not open (Windows). That is no start
+/// time: two of them would compare equal.
+fn known_start_time(secs: u64) -> Option<u64> {
+    (secs != 0).then_some(secs)
 }
 
 fn now_secs() -> u64 {
@@ -206,14 +236,46 @@ pub fn upsert(records: &mut Vec<SpawnRecord>, record: SpawnRecord) {
     records.push(record);
 }
 
+/// How often [`record_spawn`] reads the start time, and the pause between two
+/// reads. The pauses add up to a tenth of a second at most, on the one spawn
+/// path, and only while no read answers.
+const START_TIME_READS: usize = 5;
+const START_TIME_READ_GAP: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// `read` until it answers, at most [`START_TIME_READS`] times.
+fn read_with_retry(mut read: impl FnMut() -> Option<u64>) -> Option<u64> {
+    for attempt in 0..START_TIME_READS {
+        if attempt > 0 {
+            std::thread::sleep(START_TIME_READ_GAP);
+        }
+        if let Some(secs) = read() {
+            return Some(secs);
+        }
+    }
+    None
+}
+
 /// Record that this supervisor spawned a temp runner. Called at the one spawn
 /// site, for temp runners only — a named or primary runner is outside the
 /// swept port range and has no business in this file.
+///
+/// A row without a start time can never authorize a kill, so the read is tried
+/// again for a moment before the row is written without one. The caller still
+/// holds the child, so its number cannot pass to another process meanwhile.
 pub fn record_spawn(dirs: &crate::config::AmbientUserDirs, pid: u32, port: u16) {
+    let start_time_secs = read_with_retry(|| process_start_time_secs(pid));
+    if start_time_secs.is_none() {
+        tracing::warn!(
+            "no start time could be read for the temp runner spawned as PID {} on port {}; \
+             if its registry record is lost, the reconcile sweep will leave it running",
+            pid,
+            port
+        );
+    }
     let record = SpawnRecord {
         pid,
         port,
-        start_time_secs: process_start_time_secs(pid),
+        start_time_secs,
         recorded_at_secs: now_secs(),
     };
     let mut records = load(dirs);
@@ -287,12 +349,42 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_start_time_on_either_side_does_not_block_the_kill() {
-        // The reuse check catches a PROVEN mismatch. An unanswerable probe
-        // proves nothing, and the (port, pid) match still had to hold.
-        assert!(classify_listener(4242, 9899, None, &[rec(4242, 9899, Some(500))]).is_kill());
-        assert!(classify_listener(4242, 9899, Some(500), &[rec(4242, 9899, None)]).is_kill());
-        assert!(classify_listener(4242, 9899, None, &[rec(4242, 9899, None)]).is_kill());
+    fn an_unknown_start_time_on_either_side_leaves_the_listener_alone() {
+        // Without both start times nobody can tell this process from a later
+        // one that was given the same number, so nothing is stopped.
+        for (observed, recorded, names) in [
+            (None, Some(500), "live process's start time"),
+            (Some(500), None, "spawn record has no start time"),
+            (None, None, "neither"),
+        ] {
+            let v = classify_listener(4242, 9899, observed, &[rec(4242, 9899, recorded)]);
+            assert!(!v.is_kill(), "{observed:?}/{recorded:?}: {v:?}");
+            assert!(v.reason().contains(names), "{}", v.reason());
+            assert!(v.reason().contains("cannot be told"), "{}", v.reason());
+        }
+    }
+
+    #[test]
+    fn a_start_time_of_zero_is_no_start_time() {
+        assert_eq!(known_start_time(0), None);
+        assert_eq!(known_start_time(500), Some(500));
+    }
+
+    #[test]
+    fn the_start_time_is_read_again_until_it_answers() {
+        let mut reads = 0;
+        let got = read_with_retry(|| {
+            reads += 1;
+            (reads == 3).then_some(500)
+        });
+        assert_eq!((got, reads), (Some(500), 3));
+
+        let mut reads = 0;
+        let got = read_with_retry(|| {
+            reads += 1;
+            None
+        });
+        assert_eq!((got, reads), (None, START_TIME_READS));
     }
 
     #[test]
@@ -333,6 +425,9 @@ mod tests {
         let records = load(&dirs);
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!((records[0].pid, records[0].port), (own, 27_999));
+        // A row without it can never authorize a kill.
+        assert!(records[0].start_time_secs.is_some(), "{records:?}");
+        assert_eq!(records[0].start_time_secs, process_start_time_secs(own));
         assert!(path.is_file(), "the row is written at {path:?}");
 
         forget_port(&dirs, 27_999);

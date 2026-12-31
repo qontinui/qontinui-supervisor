@@ -273,8 +273,8 @@ the OS process start time, so a recycled pid cannot be mistaken for the
 original — and the sweep kills only a ledger-matched process. Because the
 ledger is on disk it survives the supervisor restart the registry does not, so
 the D7 case still works; what stops working is reaping strangers. Every
-uncertainty (absent ledger, missing row, pid mismatch, proven pid reuse,
-unreadable file) resolves to **leave it alone and say why**.
+uncertainty (absent ledger, missing row, pid mismatch, proven pid reuse, a
+start time missing on either side, unreadable file) resolves to **leave it alone and say why**.
 
 **Both outcomes reach the operator-visible log, with the victim named.** The
 sweep used to emit `"killed 1 orphaned temp-runner process(es)"` — the count

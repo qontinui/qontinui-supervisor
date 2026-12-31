@@ -7926,8 +7926,12 @@ async fn a_temp_start_writes_and_asks_nothing_outside_its_tempdir() {
             assert!(
                 crate::process::temp_runner_ledger::load(dirs)
                     .iter()
-                    .any(|row| row.pid == pid && row.port == managed.config.port),
-                "the spawn is recorded in this test's ledger at {ledger:?}"
+                    .any(|row| {
+                        row.pid == pid
+                            && row.port == managed.config.port
+                            && row.start_time_secs.is_some()
+                    }),
+                "the spawn is recorded with its start time in this test's ledger at {ledger:?}"
             );
 
             let primary_port = state
