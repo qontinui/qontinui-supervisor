@@ -600,7 +600,7 @@ pub async fn rebuild_when_idle(
                 false,
                 REBUILD_WHEN_IDLE_TREE,
                 manager::CloseIntent::Kill,
-                None,
+                manager::NO_EXE_PIN,
                 Some(exec_record.action_id),
             )
             .await;
@@ -789,7 +789,7 @@ pub async fn restart_runner(
                     force,
                     build_tree,
                     intent,
-                    None,
+                    manager::NO_EXE_PIN,
                     Some(exec_record.action_id),
                 )
                 .await
