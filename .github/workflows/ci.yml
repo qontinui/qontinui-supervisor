@@ -509,6 +509,29 @@ jobs:
       - name: Run clippy
         run: cargo clippy -- -D warnings
 
+      # build.rs turns a failed `npm ci` or `npm run build` into a warning, so
+      # clippy stays green with no dist/. The test step then builds dist/, and
+      # the "no silent recompile" assertion further down reds the job for a
+      # reason that has nothing to do with the cause. Fail here instead, and
+      # print the build script's stderr, which holds npm's own output.
+      - name: Clippy's build produced dist/
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -s dist/index.html ]; then
+            exit 0
+          fi
+          echo "::error::build.rs did not produce dist/index.html, so npm failed during the clippy step. Its output follows."
+          # Newest only: a persistent target holds one directory per past hash.
+          f=$(ls -t target/debug/build/qontinui-supervisor-*/stderr 2>/dev/null | head -n 1 || true)
+          if [ -n "$f" ]; then
+            echo "--- $f"
+            tail -n 80 "$f"
+          else
+            echo "(no build script stderr found under target/debug/build)"
+          fi
+          exit 1
+
       # The vacuity parser below is a COPY. Its source of record is
       # qontinui-claude-config/scripts/lib/cargo-vacuity.sh, which this runner
       # cannot reach, so the copy carries the source block's digest in its own
