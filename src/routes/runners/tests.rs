@@ -6645,6 +6645,7 @@ fn a_failed_start_clears_its_entered_mark_before_returning() {
 // credential, so every HTTP session spawn answered `409 drain_unreadable`.
 
 /// The `named-*` instance dirs under `dirs`' instance root.
+#[cfg(unix)]
 fn named_instance_dirs(dirs: &crate::config::AmbientUserDirs) -> Vec<String> {
     let instances = dirs
         .config_dir()
