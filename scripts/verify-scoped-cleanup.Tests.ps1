@@ -26,8 +26,9 @@ this scope rather than dot-sourced (`. verify-scoped-cleanup.ps1`), because the
 target script is a flat, unguarded top-level script: dot-sourcing it would
 actually hit the supervisor, plant cargo processes and trigger a 30-minute
 build - exactly the side effects a unit test must never cause. Same pattern as
-restart-supervisor.Tests.ps1. Extracting a function only DEFINES it; nothing
-here calls the ones with side effects.
+restart-supervisor.Tests.ps1. Extracting a function only DEFINES it. The one
+function with side effects that is also CALLED here is `Stop-AllProbes`, and
+only with its process enumeration and its kill both mocked.
 
 PowerShell 5.1 / Pester 3.4.0 compatible: legacy `Should <verb>` syntax (no
 leading dash), no BeforeAll/BeforeEach (not available in Pester 3).
@@ -69,7 +70,10 @@ $functionsToExtract = @(
     'Resolve-RunnerRepo',
     'Resolve-PoolSize',
     'Get-RunnersToStop',
-    'Resolve-TeardownExitCode'
+    'Resolve-TeardownExitCode',
+    'Write-Step',
+    'Write-Warn',
+    'Stop-AllProbes'
 )
 foreach ($name in $functionsToExtract) {
     $funcAst = $ast.FindAll(
@@ -991,7 +995,7 @@ Describe 'absence-check PASS arms are attribution-gated (source)' {
     }
 }
 
-Describe 'teardown leak visibility (source - Stop-AllProbes is never run)' {
+Describe 'teardown leak visibility (source - read as text, not run)' {
 
     # Test-ProbeIdentity's "no start time => never kill" posture is correct, but
     # it applies to IN-SESSION teardown as well as -Cleanup: such a probe is
@@ -1009,6 +1013,69 @@ Describe 'teardown leak visibility (source - Stop-AllProbes is never run)' {
     It 'warns about them rather than dropping them silently' {
         ($src -like '*$unverified.Count -gt 0*') | Should Be $true
         ($src -like '*teardown LEFT*') | Should Be $true
+    }
+}
+
+Describe 'Stop-AllProbes - the build-script sweep, run against mocked processes' {
+
+    # Cargo renamed the build-script executable from `build-script-build` to
+    # `build_script_build`. A filter that knows only one name finds nothing
+    # under the other and raises no error, so the leak is silent. A filter that
+    # is too wide leaves the package-path match as the only guard on the kill.
+    #
+    # The Get-CimInstance mock evaluates the real filter string, and accepts
+    # only exact `Name = '<literal>'` clauses joined by OR. Anything else (no
+    # filter, LIKE, a wildcard) throws, which Stop-AllProbes reports through
+    # Write-Warn and which then fails the expected-pids assertion.
+    #
+    # Every pid is odd. Windows pids are multiples of 4, so none of these can
+    # name a real process even if the Stop-Process mock were lost.
+
+    $stem = 'qontinui-cleanup-probe'
+    $ours = "$stem-0a1b2c3d"
+    $other = "$stem-9f8e7d6c"
+    $hyphenPath = 'C:\t\slot-0\debug\build\{0}-1122334455667788\build-script-build.exe'
+    $underscorePath = 'C:\t\slot-0\debug\build\{0}\1122334455667788\out\build_script_build.exe'
+
+    $script:fakeProcesses = @(
+        [PSCustomObject]@{ ProcessId = 900001; Name = 'build-script-build.exe'; ExecutablePath = ($hyphenPath -f $ours) }
+        [PSCustomObject]@{ ProcessId = 900003; Name = 'build_script_build.exe'; ExecutablePath = ($underscorePath -f $ours) }
+        [PSCustomObject]@{ ProcessId = 900005; Name = 'build-script-build.exe'; ExecutablePath = ($hyphenPath -f $other) }
+        [PSCustomObject]@{ ProcessId = 900007; Name = 'build_script_build.exe'; ExecutablePath = ($underscorePath -f $other) }
+        [PSCustomObject]@{ ProcessId = 900009; Name = 'build-script-build.exe'; ExecutablePath = ($hyphenPath -f 'serde') }
+        [PSCustomObject]@{ ProcessId = 900011; Name = 'build_script_build.exe'; ExecutablePath = ($underscorePath -f 'serde') }
+        [PSCustomObject]@{ ProcessId = 900013; Name = 'powershell.exe'; ExecutablePath = "C:\t\$ours\powershell.exe" }
+    )
+
+    Mock Write-Step { }
+    Mock Write-Warn { $script:sweepWarnings += $msg }
+    Mock Stop-Process { $script:stoppedPids += $Id }
+    Mock Get-CimInstance {
+        if (-not $Filter) { throw 'mock: un-narrowed process enumeration' }
+        $names = @()
+        foreach ($clause in ($Filter -split ' OR ')) {
+            if ($clause -notmatch "^Name = '([^'%]+)'$") { throw "mock: not an exact Name clause: $clause" }
+            $names += $Matches[1]
+        }
+        $script:fakeProcesses | Where-Object { $names -contains $_.Name }
+    }
+
+    It 'stops this run''s build script under either cargo name, and nothing else' {
+        $script:Planted = @()
+        $script:stoppedPids = @()
+        $script:sweepWarnings = @()
+        Stop-AllProbes -PackageFilter $ours -CrateRoot ''
+        ($script:stoppedPids -join ',') | Should Be '900001,900003'
+        $script:sweepWarnings.Count | Should Be 0
+    }
+
+    It 'sweeps every run under the shared stem, sparing peer packages and the shell' {
+        $script:Planted = @()
+        $script:stoppedPids = @()
+        $script:sweepWarnings = @()
+        Stop-AllProbes -PackageFilter $stem -CrateRoot ''
+        ($script:stoppedPids -join ',') | Should Be '900001,900003,900005,900007'
+        $script:sweepWarnings.Count | Should Be 0
     }
 }
 

@@ -603,7 +603,8 @@ That route flakes because it *used* to run `git fetch` inline — see
 "`/builds` must not run git" below, which removes the cause the retry works
 around.
 
-Pure decision helpers are unit-tested in
+Pure decision helpers, and teardown's build-script sweep against mocked
+processes, are unit-tested in
 `scripts/verify-scoped-cleanup.Tests.ps1` (`Invoke-Pester`). The harness is
 Windows-only and can never run on the `ubuntu-latest` gate, so everything it
 string-matches is pinned by CI-enforced Rust tests: `"env"` / `"sysinfo"` and
