@@ -1480,15 +1480,23 @@ function Stop-AllProbes {
     #    sleeps for the full -ProbeLifetimeSecs. Signature-scoped by exe path -
     #    never a tree kill.
     #
+    #    Cargo has TWO names for that child, so the filter admits both. Measured
+    #    on Windows: cargo 1.95.0, 1.96.0 and 1.99.1 run
+    #    `debug\build\<pkg>-<hash>\build-script-build.exe`; cargo 1.101.0 runs
+    #    `debug\build\<pkg>\<hash>\out\build_script_build.exe` (1.100 was not
+    #    measured). A name cargo no longer uses matches nothing and raises no
+    #    error, so a one-name filter would report a clean teardown while the
+    #    build scripts sleep on.
+    #
     #    The `Name = '...'` CIM filter is LOAD-BEARING, not stylistic: it is
     #    what keeps the `-like` sweep below from ever considering a process
-    #    outside this one image. An un-narrowed `Get-CimInstance Win32_Process`
+    #    outside these two images. An un-narrowed `Get-CimInstance Win32_Process`
     #    piped into a `-like` match on a broad pattern will match the
     #    PowerShell host running this very script (its own command line
     #    contains the pattern) - a reviewing agent did exactly that and killed
     #    its own session. Never widen this filter without re-checking that.
     try {
-        $scripts = Get-CimInstance Win32_Process -Filter "Name = 'build-script-build.exe'" -ErrorAction Stop
+        $scripts = Get-CimInstance Win32_Process -Filter "Name = 'build-script-build.exe' OR Name = 'build_script_build.exe'" -ErrorAction Stop
         foreach ($s in $scripts) {
             if ($s.ExecutablePath -and ($s.ExecutablePath -like "*$PackageFilter*")) {
                 Write-Step "teardown: stopping probe build script pid=$($s.ProcessId)"
@@ -1496,7 +1504,7 @@ function Stop-AllProbes {
             }
         }
     } catch {
-        Write-Warn "could not enumerate build-script-build.exe for teardown: $($_.Exception.Message)"
+        Write-Warn "could not enumerate build-script-build.exe / build_script_build.exe for teardown: $($_.Exception.Message)"
     }
 
     # 3. Any rustc still compiling this run's probe crate. Matched on the FULL
