@@ -242,7 +242,8 @@ pub enum PrimaryTree<'a> {
     OriginMain,
     /// The same worktree, under the container lock a restart already took
     /// before its stop. Not taken again: that lock is not reentrant.
-    OriginMainHeld(&'a SpawnContainerGuard),
+    /// The guard is the caller's proof that it holds the lock, never read.
+    OriginMainHeld(#[allow(dead_code)] &'a SpawnContainerGuard),
     /// The live runner checkout.
     LiveTree,
 }
