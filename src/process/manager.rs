@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
 
+use crate::build_profile::RunnerBuildProfile;
 use crate::config::{
     TargetDirSource, RUNNER_GRACEFUL_STOP_REQUEST_TIMEOUT_MS, RUNNER_GRACEFUL_STOP_TIMEOUT_MS,
     RUNNER_HANDOFF_GRACEFUL_STOP_TIMEOUT_MS,
@@ -16,6 +17,7 @@ use crate::process::env_forwarders;
 use crate::process::executable_copy::copy_executable;
 use crate::process::instance_root::{self, InstanceRoot};
 use crate::process::port::wait_for_port_free;
+pub use crate::process::primary_start::StartIntent;
 use crate::process::stop_ledger::{
     resolve_stop_target, verify_target_image, PidSource, StopLedger, StopStrategy, StopTarget,
     TargetVerification as StopVerification,
@@ -268,17 +270,41 @@ pub struct StaleBinary {
     pub age_delta_secs: i64,
 }
 
-/// Stat the supervisor's per-runner exe copy and return its mtime.
+/// Stat the copy THIS runner is running and return its mtime.
 ///
 /// Returns `None` when the copy does not exist yet (runner never started under
 /// this supervisor, or the path resolver failed to copy). The live path is
 /// determined by [`crate::config::SupervisorConfig::runner_exe_copy_path`] —
 /// pool-named for `Temp`/`Named`, id-named for `Primary`/`External`.
-pub fn running_binary_mtime(
+///
+/// A primary can run from a copy in either profile dir, and an old copy can
+/// sit beside the live one, so "the first copy that exists" can name the wrong
+/// binary. The copy is therefore the one this supervisor DEPLOYED (the
+/// resolved record's profile), else — for an adopted runner it never started —
+/// the live PID's own image path, else the configured copy path.
+pub async fn running_binary_mtime(
     state: &SharedState,
-    config: &crate::config::RunnerConfig,
+    managed: &ManagedRunner,
 ) -> Option<std::time::SystemTime> {
-    let path = state.config.runner_exe_copy_path(config);
+    let deployed_profile = managed
+        .resolved_exe
+        .read()
+        .await
+        .as_ref()
+        .map(|r| r.profile);
+    let path = match deployed_profile {
+        Some(profile) => state
+            .config
+            .runner_exe_copy_path_for(&managed.config, profile),
+        None => {
+            let pid = managed.runner.read().await.pid;
+            let image = match pid {
+                Some(pid) => crate::process::proc_kill::pid_exe_path(pid).await,
+                None => None,
+            };
+            image.unwrap_or_else(|| state.config.runner_exe_copy_path(&managed.config))
+        }
+    };
     std::fs::metadata(&path).ok()?.modified().ok()
 }
 
@@ -288,10 +314,7 @@ pub fn running_binary_mtime(
 pub async fn newest_slot_binary_mtime(state: &SharedState) -> Option<(u8, std::time::SystemTime)> {
     let mut best: Option<(u8, std::time::SystemTime)> = None;
     for slot in &state.build_pool.slots {
-        let path = slot
-            .target_dir
-            .join("debug")
-            .join(crate::config::RUNNER_BIN_NAME);
+        let path = slot.exe_path();
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -351,11 +374,22 @@ pub fn compute_stale_binary(
 /// treat the field as strictly informational.
 pub async fn stale_binary_for_runner(
     state: &SharedState,
-    config: &crate::config::RunnerConfig,
+    managed: &ManagedRunner,
 ) -> Option<StaleBinary> {
-    let running = running_binary_mtime(state, config);
-    let newest_slot = newest_slot_binary_mtime(state).await;
-    compute_stale_binary(running, newest_slot)
+    let config = &managed.config;
+    let running = running_binary_mtime(state, managed).await;
+    // An optimized primary is built into its own dir, not a pool slot: a
+    // newer dev slot build is not a newer build of what the primary runs.
+    let profile = state.config.runner_profile(config);
+    let newest = if profile == RunnerBuildProfile::Dev {
+        newest_slot_binary_mtime(state).await
+    } else {
+        std::fs::metadata(state.config.primary_exe_path(profile))
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|t| (crate::build_profile::PRIMARY_BUILD_SLOT_ID as u8, t))
+    };
+    compute_stale_binary(running, newest)
 }
 
 /// Resolve the last-known-good runner exe path.
@@ -370,26 +404,48 @@ pub async fn stale_binary_for_runner(
 /// or a subsequent rename never landed), the stale `LkgInfo` is cleared
 /// before returning the error so `/health.build.lkg` no longer reports
 /// metadata for an exe that doesn't exist.
-pub async fn resolve_lkg_exe(state: &SharedState) -> Result<std::path::PathBuf, SupervisorError> {
-    let info_present = state.build_pool.last_known_good.read().await.is_some();
+///
+/// Per profile: temp runners' `use_lkg` asks for the `dev` LKG; the primary's
+/// fallbacks ask for its configured profile's. Where that LKG lives on disk is
+/// [`crate::state::lkg_on_disk`] (which also reads a legacy flat `dev` LKG).
+pub async fn resolve_lkg_exe(
+    state: &SharedState,
+    profile: RunnerBuildProfile,
+) -> Result<std::path::PathBuf, SupervisorError> {
+    let lock = state.build_pool.lkg_for(profile);
+    let info_present = lock.read().await.is_some();
     if !info_present {
-        return Err(SupervisorError::Process(
-            "No last-known-good runner binary recorded yet. Run a build that succeeds first."
-                .to_string(),
-        ));
-    }
-    let p = state.config.lkg_exe_path();
-    if !p.exists() {
-        // Drop the stale in-memory entry so /health and /builds stop
-        // reporting metadata for an exe that's no longer on disk.
-        let mut guard = state.build_pool.last_known_good.write().await;
-        *guard = None;
         return Err(SupervisorError::Process(format!(
-            "LKG metadata is set but exe is missing at {:?}. The LKG dir may have been wiped; rebuild to repopulate.",
-            p
+            "No {profile} last-known-good runner binary recorded yet. Run a {profile} build \
+             that succeeds first."
         )));
     }
-    Ok(p)
+    match crate::state::lkg_on_disk(&state.config, profile) {
+        Some((_, p)) => Ok(p),
+        None => {
+            // Drop the stale in-memory entry so /health and /builds stop
+            // reporting metadata for an exe that's no longer on disk.
+            *lock.write().await = None;
+            Err(SupervisorError::Process(format!(
+                "{profile} LKG metadata is set but no exe is at {:?}. The LKG dir may have been \
+                 wiped; rebuild to repopulate.",
+                state.config.lkg_exe_path(profile)
+            )))
+        }
+    }
+}
+
+/// Which profile's LKG exe `path` is, if it is one (the per-profile dirs and
+/// the legacy flat dev LKG). `None` for any other path.
+pub fn lkg_profile_of(
+    config: &crate::config::SupervisorConfig,
+    path: &std::path::Path,
+) -> Option<RunnerBuildProfile> {
+    RunnerBuildProfile::ALL.into_iter().find(|profile| {
+        crate::state::lkg_location_candidates(config, *profile)
+            .iter()
+            .any(|(_, exe)| exe == path)
+    })
 }
 
 /// Filename of the sidecar that records the provenance of a slot's exe — the
@@ -484,8 +540,9 @@ pub struct BuildProvenance {
 /// Absence is "unknown provenance" — never an error. Slots self-heal on the
 /// next successful build, which rewrites the sidecar.
 pub fn read_slot_provenance(slot_target_dir: &std::path::Path) -> Option<BuildProvenance> {
-    let p = slot_target_dir
-        .join("debug")
+    // Pool slots only ever hold the dev profile.
+    let p = RunnerBuildProfile::Dev
+        .artifact_dir(slot_target_dir)
         .join(SLOT_PROVENANCE_SIDECAR_FILENAME);
     let content = std::fs::read_to_string(&p).ok()?;
     serde_json::from_str::<BuildProvenance>(&content).ok()
@@ -670,8 +727,9 @@ pub fn start_provenance_gate(
                 "Refusing to start non-temp runner from slot {slot_id}: its exe was built \
                  from a foreign override tree (source=override, built_from={}, sha={sha}), \
                  not the live runner tree. Deploying it would put unverified branch code on \
-                 a managed runner. Recovery: POST /runner/fix-and-rebuild to rebuild the \
-                 live tree into the slots, then start. (Temp runners via spawn-test may run \
+                 a managed runner. Recovery: POST /runner/restart {{\"rebuild\": true}} to \
+                 rebuild the primary from origin/main (or POST /runner/fix-and-rebuild to rebuild the \
+                 live tree into the slots), then start. (Temp runners via spawn-test may run \
                  foreign refs; non-temp runners may not.)",
                 prov.built_from,
             )))
@@ -732,14 +790,7 @@ pub async fn pick_slot_for_resolution(state: &SharedState) -> Option<usize> {
         .build_pool
         .slots
         .iter()
-        .map(|s| {
-            (
-                s.id,
-                s.target_dir
-                    .join("debug")
-                    .join(crate::config::RUNNER_BIN_NAME),
-            )
-        })
+        .map(|s| (s.id, s.exe_path()))
         .collect();
     pick_slot_decision(last, &slots, |p| p.exists())
 }
@@ -803,6 +854,7 @@ pub async fn compute_slot_freshness(state: &SharedState) -> SlotFreshness {
     let local_build_adoption = picked_slot_id.and_then(|pid| {
         evaluate_local_build_adoption(
             &state.config,
+            RunnerBuildProfile::Dev,
             pid,
             &state.config.runner_exe_path_for_slot(pid),
         )
@@ -1079,12 +1131,17 @@ impl LocalBuildAdoption {
 ///
 /// `None` when there is nothing to say: no readable local build, no readable
 /// slot mtime, or the slot is at least as new (the healthy steady state).
+///
+/// `profile` is the profile being resolved: the local build compared is the
+/// one in THAT profile's dir (`target/debug/` for the pool, `target/release-checked/`
+/// against the primary's own build dir).
 pub fn evaluate_local_build_adoption(
     config: &crate::config::SupervisorConfig,
+    profile: RunnerBuildProfile,
     picked_slot_id: usize,
     picked_slot_path: &std::path::Path,
 ) -> Option<LocalBuildAdoption> {
-    let (target_dir_source, legacy_exe) = config.runner_exe_path_resolved();
+    let (target_dir_source, legacy_exe) = config.runner_exe_path_resolved(profile);
     evaluate_local_build_adoption_at(
         &legacy_exe,
         target_dir_source,
@@ -1156,19 +1213,12 @@ pub fn format_target_debug_warning(s: &TargetDebugStaleness) -> String {
 /// check. Returns `None` when the legacy exe is absent, no slot exes exist,
 /// or the legacy exe is not strictly older than every slot exe.
 fn compute_target_debug_staleness_for_state(state: &SharedState) -> Option<TargetDebugStaleness> {
-    let legacy = state.config.runner_exe_path();
+    let legacy = state.config.runner_exe_path(RunnerBuildProfile::Dev);
     let slot_paths: Vec<(usize, std::path::PathBuf)> = state
         .build_pool
         .slots
         .iter()
-        .map(|s| {
-            (
-                s.id,
-                s.target_dir
-                    .join("debug")
-                    .join(crate::config::RUNNER_BIN_NAME),
-            )
-        })
+        .map(|s| (s.id, s.exe_path()))
         .collect();
     let slot_refs: Vec<(usize, &std::path::Path)> = slot_paths
         .iter()
@@ -1214,6 +1264,15 @@ pub enum ExeOrigin {
     AdoptedLocalBuild(TargetDirSource),
     /// A per-runner `source_exe_override` (today: the LKG pin).
     PinnedOverride,
+    /// The primary's dedicated build dir (`target-pool/primary/<profile-dir>/`),
+    /// built by the supervisor in an optimized profile. The primary's analogue
+    /// of [`ExeOrigin::Slot`]: a supervisor build, gated the same way.
+    PrimaryBuildDir(RunnerBuildProfile),
+    /// The primary's optimized profile had nothing startable and its build
+    /// failed, so an UNATTENDED start fell back to an LKG — the profile is the
+    /// LKG's. `Dev` is the debug fallback that `/health` shows as configured ≠
+    /// observed. Never produced for an operator start (which refuses instead).
+    LkgFallback(RunnerBuildProfile),
 }
 
 impl ExeOrigin {
@@ -1226,6 +1285,8 @@ impl ExeOrigin {
                 format!("adopted_local_build:{}", src.label())
             }
             ExeOrigin::PinnedOverride => "pinned_override".to_string(),
+            ExeOrigin::PrimaryBuildDir(profile) => format!("primary_build_dir:{profile}"),
+            ExeOrigin::LkgFallback(profile) => format!("lkg_fallback:{profile}"),
         }
     }
 
@@ -1242,7 +1303,10 @@ impl ExeOrigin {
     pub fn target_dir_source(self) -> Option<TargetDirSource> {
         match self {
             ExeOrigin::CargoTargetDir(src) | ExeOrigin::AdoptedLocalBuild(src) => Some(src),
-            ExeOrigin::Slot(_) | ExeOrigin::PinnedOverride => None,
+            ExeOrigin::Slot(_)
+            | ExeOrigin::PinnedOverride
+            | ExeOrigin::PrimaryBuildDir(_)
+            | ExeOrigin::LkgFallback(_) => None,
         }
     }
 
@@ -1278,6 +1342,12 @@ pub struct ResolvedRunnerExe {
     /// explicit opt-in. Callers MUST surface it — an opted-in stale spawn
     /// states its staleness, it does not go quiet.
     pub unverified_warning: Option<String>,
+    /// The cargo profile of the resolved artifact — what the runner will
+    /// actually be (the configured profile, except on an LKG fallback).
+    pub profile: RunnerBuildProfile,
+    /// Why the resolved profile differs from the configured one, when it does
+    /// (the unattended dev-LKG fallback). Surfaced on `/health`.
+    pub profile_fallback: Option<String>,
 }
 
 impl ResolvedRunnerExe {
@@ -1327,7 +1397,7 @@ pub fn read_provenance_beside_exe(exe_path: &std::path::Path) -> Option<BuildPro
 pub const ALLOW_UNVERIFIED_EXE_ENV: &str = "QONTINUI_SUPERVISOR_ALLOW_UNVERIFIED_EXE";
 
 /// Is the fleet-level unverified-exe opt-in set?
-pub fn allow_unverified_exe_env() -> bool {
+pub(crate) fn allow_unverified_exe_env() -> bool {
     std::env::var(ALLOW_UNVERIFIED_EXE_ENV)
         .ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1376,8 +1446,12 @@ pub fn unverified_exe_gate(
     resolved: &ResolvedRunnerExe,
 ) -> Result<ExeIdentityVerdict, SupervisorError> {
     let target_dir_source = match resolved.origin {
-        // Slots and explicit pins are governed elsewhere.
-        ExeOrigin::Slot(_) | ExeOrigin::PinnedOverride => return Ok(ExeIdentityVerdict::Verified),
+        // Slots, the primary build dir, LKGs and explicit pins are governed
+        // elsewhere — each is a supervisor-produced artifact.
+        ExeOrigin::Slot(_)
+        | ExeOrigin::PinnedOverride
+        | ExeOrigin::PrimaryBuildDir(_)
+        | ExeOrigin::LkgFallback(_) => return Ok(ExeIdentityVerdict::Verified),
         // Both non-pool origins run the SAME gate. An adopted local build is
         // vouched by construction, so it takes the allow arm below — but it is
         // routed through the identical predicate rather than short-circuited,
@@ -1402,7 +1476,8 @@ pub fn unverified_exe_gate(
          an exe, so resolution fell through to this artifact — the one nobody maintains (on \
          2026-08-06 it was a 54-day-old binary that started healthy and served the UI Bridge \
          while a spawn-test believed it was measuring a branch). Recovery: \
-         POST /runners/spawn-test {{\"rebuild\": true}} (or POST /runner/fix-and-rebuild) so the \
+         POST /runners/spawn-test {{\"rebuild\": true}} (for the primary, POST /runner/restart \
+         {{\"rebuild\": true}}) so the \
          binary carries a provenance record. To deliberately run whatever exists, re-send with \
          {{\"allow_stale_fallback\": true}} — the response will state the staleness — or set \
          {env}=1 on the supervisor.",
@@ -1455,10 +1530,15 @@ pub fn unverified_exe_gate(
 /// log line when the picked slot's `.git_sha` sidecar differs from any other
 /// slot's sidecar. The warning is observability only — resolution proceeds
 /// with the picked slot regardless. See `proj_supervisor_slot_resolution_order`.
+///
+/// Resolves in the `dev` profile — the profile of every temp and named runner,
+/// which is what every caller of this thin wrapper starts.
 pub async fn resolve_source_exe(
     state: &SharedState,
 ) -> Result<std::path::PathBuf, SupervisorError> {
-    resolve_source_exe_detailed(state).await.map(|r| r.path)
+    resolve_source_exe_detailed(state, RunnerBuildProfile::Dev)
+        .await
+        .map(|r| r.path)
 }
 
 /// [`resolve_source_exe`] variant that ALSO returns the [`ExeOrigin`] the exe
@@ -1481,18 +1561,134 @@ pub async fn resolve_source_exe(
 /// class the gate exists to kill. One pick, gate and path from the same id.
 pub async fn resolve_source_exe_with_origin(
     state: &SharedState,
+    profile: RunnerBuildProfile,
 ) -> Result<(ExeOrigin, std::path::PathBuf), SupervisorError> {
-    resolve_source_exe_detailed(state)
+    resolve_source_exe_detailed(state, profile)
         .await
         .map(|r| (r.origin, r.path))
 }
 
-/// Full resolution: the winning path, WHICH source produced it, its mtime and
-/// its build identity. The two thinner wrappers above delegate here so there is
-/// exactly one resolution implementation.
+/// Full resolution in `profile`: the winning path, WHICH source produced it,
+/// its mtime and its build identity. The thinner wrappers above delegate here
+/// so there is exactly one resolution implementation.
+///
+/// `profile` selects the artifact store: `Dev` resolves the build pool (every
+/// temp and named runner, and a primary configured as `dev` — behaviour
+/// unchanged); an optimized profile resolves the primary's own build dir
+/// ([`resolve_primary_dir_exe`]). An optimized resolution NEVER yields a `dev`
+/// artifact — that substitution is a decision only the primary start path
+/// makes, and only for an unattended start ([`crate::process::primary_start`]).
 pub async fn resolve_source_exe_detailed(
     state: &SharedState,
+    profile: RunnerBuildProfile,
 ) -> Result<ResolvedRunnerExe, SupervisorError> {
+    if profile != RunnerBuildProfile::Dev {
+        return resolve_primary_dir_exe(state, profile)
+            .await
+            .ok_or_else(|| {
+                let tried = std::iter::once(state.config.primary_exe_path(profile))
+                    .chain(
+                        state
+                            .config
+                            .runner_exe_candidates(profile)
+                            .into_iter()
+                            .map(|(_, p)| p),
+                    )
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                SupervisorError::Process(format!(
+                    "No {profile} runner exe found (tried: {tried}). Build one with \
+                 POST /runner/restart {{\"rebuild\": true}}."
+                ))
+            });
+    }
+    resolve_pool_exe(state).await
+}
+
+/// Resolution for an optimized primary profile. `None` when no artifact of
+/// `profile` exists anywhere.
+///
+/// 1. The supervisor's own build, `target-pool/primary/<profile-dir>/` —
+///    unless a NEWER, vouched local build of the same profile
+///    (`<target>/<profile-dir>/`, what dev-start builds) can be adopted over it,
+///    by the same rule a slot uses ([`evaluate_local_build_adoption_at`]).
+/// 2. Otherwise the local build of that profile through cargo's target-dir
+///    precedence — `CargoTargetDir` when it proves nothing, so the caller's
+///    [`unverified_exe_gate`] decides; `AdoptedLocalBuild` when it carries a
+///    vouched sidecar.
+pub async fn resolve_primary_dir_exe(
+    state: &SharedState,
+    profile: RunnerBuildProfile,
+) -> Option<ResolvedRunnerExe> {
+    let built = state.config.primary_exe_path(profile);
+    if built.exists() {
+        if let Some(adoption) = evaluate_local_build_adoption(
+            &state.config,
+            profile,
+            crate::build_profile::PRIMARY_BUILD_SLOT_ID,
+            &built,
+        ) {
+            let msg = adoption.message();
+            if adoption.adopted {
+                info!("{}", msg);
+                state
+                    .logs
+                    .emit(LogSource::Supervisor, LogLevel::Info, msg)
+                    .await;
+                return Some(ResolvedRunnerExe {
+                    mtime: Some(adoption.finding.legacy_mtime),
+                    path: adoption.finding.legacy_path,
+                    origin: ExeOrigin::AdoptedLocalBuild(adoption.target_dir_source),
+                    provenance: adoption.provenance,
+                    unverified_warning: None,
+                    profile,
+                    profile_fallback: None,
+                });
+            }
+            warn!("{}", msg);
+            state
+                .logs
+                .emit(LogSource::Supervisor, LogLevel::Warn, msg)
+                .await;
+        }
+        return Some(ResolvedRunnerExe {
+            mtime: file_mtime(&built),
+            provenance: read_provenance_beside_exe(&built),
+            path: built,
+            origin: ExeOrigin::PrimaryBuildDir(profile),
+            unverified_warning: None,
+            profile,
+            profile_fallback: None,
+        });
+    }
+    let candidates = state.config.runner_exe_candidates(profile);
+    let (src, path) = candidates.into_iter().find(|(_, p)| p.exists())?;
+    let provenance = read_provenance_beside_exe(&path);
+    let sidecar_mtime = path
+        .parent()
+        .map(|d| d.join(SLOT_PROVENANCE_SIDECAR_FILENAME))
+        .and_then(|p| file_mtime(&p));
+    let mtime = file_mtime(&path);
+    let adoptable =
+        mtime.is_some_and(|m| local_build_is_adoptable(provenance.as_ref(), sidecar_mtime, m));
+    Some(ResolvedRunnerExe {
+        mtime,
+        provenance,
+        path,
+        origin: if adoptable {
+            ExeOrigin::AdoptedLocalBuild(src)
+        } else {
+            ExeOrigin::CargoTargetDir(src)
+        },
+        unverified_warning: None,
+        profile,
+        profile_fallback: None,
+    })
+}
+
+/// Pool resolution (the `dev` profile): the existing slot ladder.
+async fn resolve_pool_exe(state: &SharedState) -> Result<ResolvedRunnerExe, SupervisorError> {
     if let Some(picked_id) = pick_slot_for_resolution(state).await {
         let picked_path = state.config.runner_exe_path_for_slot(picked_id);
 
@@ -1555,9 +1751,12 @@ pub async fn resolve_source_exe_detailed(
         // An explicit LKG request never reaches here — `source_exe_override`
         // short-circuits resolution upstream — so "unless the operator asks for
         // the LKG binary" holds by construction.
-        if let Some(adoption) =
-            evaluate_local_build_adoption(&state.config, picked_id, &picked_path)
-        {
+        if let Some(adoption) = evaluate_local_build_adoption(
+            &state.config,
+            RunnerBuildProfile::Dev,
+            picked_id,
+            &picked_path,
+        ) {
             let adopt = adoption.adopted;
             let msg = adoption.message();
             // Adoption is the HEALTHY outcome this fix exists to produce — the
@@ -1591,6 +1790,8 @@ pub async fn resolve_source_exe_detailed(
                     origin: ExeOrigin::AdoptedLocalBuild(adoption.target_dir_source),
                     provenance: adoption.provenance,
                     unverified_warning: None,
+                    profile: RunnerBuildProfile::Dev,
+                    profile_fallback: None,
                 });
             }
         }
@@ -1607,13 +1808,15 @@ pub async fn resolve_source_exe_detailed(
             origin: ExeOrigin::Slot(picked_id),
             provenance,
             unverified_warning: None,
+            profile: RunnerBuildProfile::Dev,
+            profile_fallback: None,
         });
     }
 
     // Preference 3: the non-pool cargo target dir, resolved through cargo's own
     // precedence ladder. No slot id — callers that gate on provenance treat
     // this as the most-unknown artifact there is.
-    let candidates = state.config.runner_exe_candidates();
+    let candidates = state.config.runner_exe_candidates(RunnerBuildProfile::Dev);
     if let Some((src, path)) = candidates.iter().find(|(_, p)| p.exists()) {
         return Ok(ResolvedRunnerExe {
             mtime: file_mtime(path),
@@ -1621,6 +1824,8 @@ pub async fn resolve_source_exe_detailed(
             path: path.clone(),
             origin: ExeOrigin::CargoTargetDir(*src),
             unverified_warning: None,
+            profile: RunnerBuildProfile::Dev,
+            profile_fallback: None,
         });
     }
 
@@ -1640,7 +1845,7 @@ pub async fn resolve_source_exe_detailed(
 
 /// mtime of a path, `None` when it can't be stat'd. Best-effort by design —
 /// an unreadable mtime is reported as unknown, never as fresh.
-fn file_mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
+pub(crate) fn file_mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
@@ -2367,7 +2572,7 @@ pub async fn boot_start_runner(
         format!("boot_start;runner={runner_id}"),
         BOOT_START_INITIATOR,
         "the boot auto-start task",
-        StartAs::Registered,
+        StartAs::Boot,
     )
     .await
 }
@@ -2403,6 +2608,10 @@ pub enum StartAs {
     /// Proceed only while the registry still holds this entry. A start queued
     /// behind a `test-*` teardown must not spawn into the root it reaped.
     Registered,
+    /// As [`Self::Registered`], for the `--auto-start` boot start: nobody is
+    /// present, so an optimized primary with no artifact of its own may fall
+    /// back to a dev one ([`StartIntent::Unattended`]).
+    Boot,
     /// The start half of a restart. `removed_by_its_stop` is whether that
     /// restart's own stop took the entry out of the registry, as a `test-*`
     /// runner's does: this start puts such an entry back. Otherwise it proceeds
@@ -2415,6 +2624,88 @@ pub enum StartAs {
     AfterCrash {
         exited_spawned_at: chrono::DateTime<chrono::Utc>,
     },
+}
+
+/// Which exe a start launches, decided before it takes the runner's lifecycle
+/// lock.
+#[derive(Clone, Debug)]
+enum StartExe {
+    /// Nothing decided: the runner's `source_exe_override`, else resolution.
+    Resolve,
+    /// Exactly this exe (a restart's LKG pin). A missing file fails the start.
+    Pinned(std::path::PathBuf),
+    /// What [`crate::process::primary_start::prepare_primary_start`] chose for
+    /// an optimized primary, its profile and any fallback reason included.
+    Prepared(ResolvedRunnerExe),
+}
+
+/// Decide what an optimized primary starts from, BEFORE its lifecycle lock is
+/// taken (and, for a restart, before anything is stopped): this can run a whole
+/// cold build, which must not hold up a stop. `None` when there is nothing to
+/// prepare: any other runner, a `dev` primary, or one pinned by
+/// `source_exe_override`.
+///
+/// Every `Err` comes after a build was attempted
+/// ([`crate::process::primary_start::prepare_optimized_primary`]).
+async fn prepare_start_of(
+    state: &SharedState,
+    managed: &ManagedRunner,
+    intent: StartIntent,
+) -> Result<Option<crate::process::primary_start::PreparedPrimary>, SupervisorError> {
+    let profile = state.config.runner_profile(&managed.config);
+    if profile == RunnerBuildProfile::Dev || managed.source_exe_override.read().await.is_some() {
+        return Ok(None);
+    }
+    crate::process::primary_start::prepare_primary_start(state, profile, intent)
+        .await
+        .map(Some)
+}
+
+/// The [`StartExe`] of a start that is not a restart's. A start that will be
+/// refused anyway (the runner is up, a live runner holds its port, a stop
+/// outranks a crash restart, or the supervisor is shutting down) prepares
+/// nothing, so it never builds first; the locked start makes the refusal. One whose build ran yields to a stop
+/// asked meanwhile, as a primary rebuild does ([`StopsSince`]).
+async fn exe_for_start(
+    state: &SharedState,
+    managed: &ManagedRunner,
+    start_as: StartAs,
+) -> Result<StartExe, SupervisorError> {
+    let intent = match start_as {
+        StartAs::Registered => StartIntent::Operator,
+        StartAs::Boot | StartAs::AfterCrash { .. } => StartIntent::Unattended,
+        // `restart_after_gate` prepared before its stop.
+        StartAs::Restart { .. } => return Ok(StartExe::Resolve),
+    };
+    if state.config.runner_profile(&managed.config) == RunnerBuildProfile::Dev {
+        return Ok(StartExe::Resolve);
+    }
+    let since = {
+        let runner = managed.runner.read().await;
+        let spawns = managed.recent_spawns.read().await;
+        let crash_restart = matches!(start_as, StartAs::AfterCrash { .. });
+        if runner.running
+            || newest_spawn_is_up(runner.started_at, &spawns)
+            || (crash_restart && runner.stop_requested)
+            || refuses_start_at_shutdown(state, &managed.config.kind(), crash_restart)
+        {
+            return Ok(StartExe::Resolve);
+        }
+        StopsSince::of(&runner)
+    };
+    refuse_if_port_held_by_live_runner(managed.config.port).await?;
+    let Some(prepared) = prepare_start_of(state, managed, intent).await? else {
+        return Ok(StartExe::Resolve);
+    };
+    if prepared.built && since.abandons(&*managed.runner.read().await).is_err() {
+        return Err(SupervisorError::after_act(
+            SupervisorError::StartSuperseded(format!(
+                "runner '{}' was asked to stop while its {} artifact was being built",
+                managed.config.id, prepared.resolved.profile
+            )),
+        ));
+    }
+    Ok(StartExe::Prepared(prepared.resolved))
 }
 
 /// Start a runner given a direct `Arc<ManagedRunner>` reference.
@@ -2442,6 +2733,19 @@ pub async fn start_managed_runner(
     initiated_by: Option<uuid::Uuid>,
     start_as: StartAs,
 ) -> Result<(), SupervisorError> {
+    let exe = exe_for_start(state, managed, start_as).await?;
+    start_runner_from(state, managed, initiated_by, start_as, exe).await
+}
+
+/// [`start_managed_runner`] from an exe already decided. A restart calls it
+/// directly, because it decides before its stop.
+async fn start_runner_from(
+    state: &SharedState,
+    managed: &Arc<ManagedRunner>,
+    initiated_by: Option<uuid::Uuid>,
+    start_as: StartAs,
+    exe: StartExe,
+) -> Result<(), SupervisorError> {
     // Ordered against this runner's stops, the max-age sweep and the shutdown
     // sweep, from before the checks in `start_holding_the_lifecycle_lock` through
     // recording the spawn and spawning its exit monitor. A stop that arrives
@@ -2455,7 +2759,7 @@ pub async fn start_managed_runner(
     let (state, managed) = (state.clone(), managed.clone());
     run_detached(async move {
         let _lifecycle = lifecycle;
-        start_holding_the_lifecycle_lock(&state, &managed, initiated_by, start_as).await
+        start_holding_the_lifecycle_lock(&state, &managed, initiated_by, start_as, exe).await
     })
     .await
 }
@@ -2538,6 +2842,7 @@ async fn start_holding_the_lifecycle_lock(
     managed: &Arc<ManagedRunner>,
     initiated_by: Option<uuid::Uuid>,
     start_as: StartAs,
+    exe: StartExe,
 ) -> Result<(), SupervisorError> {
     // With the parallel build pool, a concurrent build on one slot does not
     // prevent us from starting a runner from a previously-built exe in
@@ -2570,7 +2875,7 @@ async fn start_holding_the_lifecycle_lock(
     }
 
     match start_as {
-        StartAs::Registered => {
+        StartAs::Registered | StartAs::Boot => {
             if !is_registered(state, managed).await {
                 return Err(SupervisorError::RunnerNotFound(runner_id));
             }
@@ -2653,7 +2958,7 @@ async fn start_holding_the_lifecycle_lock(
         mut child,
         panic_log_dir,
         isolation,
-    } = start_exe_mode_for_runner(state, managed, crash_restart).await?;
+    } = start_exe_mode_for_runner(state, managed, crash_restart, exe).await?;
     *managed.isolation.write().await = Some(isolation.clone());
 
     let pid = child.id();
@@ -3830,6 +4135,7 @@ async fn start_exe_mode_for_runner(
     state: &SharedState,
     managed: &ManagedRunner,
     crash_restart: bool,
+    exe: StartExe,
 ) -> Result<SpawnResult, SupervisorError> {
     // Locate the source exe. The per-runner `source_exe_override` takes
     // precedence — set by `spawn_test` when the caller passes `use_lkg: true`
@@ -3855,20 +4161,26 @@ async fn start_exe_mode_for_runner(
     // than seeded with a `None` nothing ever reads.
     let resolved_record: Option<ResolvedRunnerExe>;
     let source_exe = {
-        let override_path = managed.source_exe_override.read().await.clone();
+        let override_path = match &exe {
+            StartExe::Pinned(pin) => Some(pin.clone()),
+            StartExe::Prepared(_) => None,
+            StartExe::Resolve => managed.source_exe_override.read().await.clone(),
+        };
         match override_path {
             Some(p) if p.exists() => {
                 info!(
                     "Runner '{}' pinned to source exe override {:?}",
                     managed.config.name, p
                 );
-                // The only producer of `source_exe_override` today is a
-                // `use_lkg: true` spawn, so the LKG record IS this exe's
-                // provenance — but only claim that when the override actually
-                // points at the LKG exe. A future override producer aiming
-                // elsewhere must not silently inherit the LKG's sha.
-                if p == state.config.lkg_exe_path() {
-                    if let Some(info) = state.build_pool.last_known_good.read().await.as_ref() {
+                // The pins are a `use_lkg: true` spawn's `source_exe_override`
+                // and a primary restart's [`StartExe::Pinned`], both pointing
+                // at an LKG exe, so the LKG record IS this exe's provenance —
+                // but only claim that when the path actually points at the LKG
+                // exe. A future pin aiming elsewhere must not silently inherit
+                // the LKG's sha.
+                let lkg_profile = lkg_profile_of(&state.config, &p);
+                if let Some(profile) = lkg_profile {
+                    if let Some(info) = state.build_pool.lkg_for(profile).read().await.as_ref() {
                         resolved_provenance = Some(BuildProvenance {
                             sha: info.sha.clone(),
                             source: info.source,
@@ -3883,6 +4195,11 @@ async fn start_exe_mode_for_runner(
                     origin: ExeOrigin::PinnedOverride,
                     provenance: resolved_provenance.clone(),
                     unverified_warning: None,
+                    // A pin names its profile only when it is an LKG; any
+                    // other pin is taken to be the runner's own profile.
+                    profile: lkg_profile
+                        .unwrap_or_else(|| state.config.runner_profile(&managed.config)),
+                    profile_fallback: None,
                 });
                 p
             }
@@ -3915,7 +4232,17 @@ async fn start_exe_mode_for_runner(
                 // exactly what moves `last_successful_slot` — could deploy a
                 // slot the gate never saw.)
                 let is_temp = is_temp_runner(&managed.config.id);
-                let mut resolved = resolve_source_exe_detailed(state).await?;
+                // The profile threads from the config: `dev` for temp/named
+                // runners (unchanged), the configured profile for the primary.
+                let profile = state.config.runner_profile(&managed.config);
+                // An optimized primary arrives with its artifact prepared
+                // (`primary_start`), built if it had to be. With none prepared,
+                // or one that has gone since, this resolves the same profile
+                // and never builds: the lifecycle lock is held here.
+                let mut resolved = match exe {
+                    StartExe::Prepared(prepared) if prepared.path.exists() => prepared,
+                    _ => resolve_source_exe_detailed(state, profile).await?,
+                };
                 match resolved.origin {
                     ExeOrigin::Slot(picked_id) => {
                         // Same single pick the gate evaluates, so the recorded
@@ -3957,6 +4284,26 @@ async fn start_exe_mode_for_runner(
                             }
                         }
                     }
+                    // The primary's own build dir is a supervisor build: the
+                    // same posture as a slot.
+                    ExeOrigin::PrimaryBuildDir(_) => {
+                        resolved_provenance = resolved.provenance.clone();
+                        if let Some(StartProvenanceWarning(msg)) = start_provenance_gate(
+                            is_temp,
+                            crate::build_profile::PRIMARY_BUILD_SLOT_ID,
+                            resolved.provenance.as_ref(),
+                        )? {
+                            warn!("{}", msg);
+                            state
+                                .logs
+                                .emit(LogSource::Supervisor, LogLevel::Warn, msg)
+                                .await;
+                        }
+                    }
+                    // An LKG holds only vouched builds by construction.
+                    ExeOrigin::LkgFallback(_) => {
+                        resolved_provenance = resolved.provenance.clone();
+                    }
                     // `resolve_source_exe_detailed` never yields a pinned
                     // override — that arm is handled above, from the per-runner
                     // `source_exe_override`.
@@ -3973,14 +4320,21 @@ async fn start_exe_mode_for_runner(
     // binary's directory.
     if let Some(record) = &resolved_record {
         info!(
-            "Runner '{}' source exe resolved: {} (origin {}, mtime {}, identity {})",
+            "Runner '{}' source exe resolved: {} (origin {}, profile {}, mtime {}, identity {})",
             managed.config.name,
             record.path.display(),
             record.origin.label(),
+            record.profile,
             record.mtime_rfc3339().as_deref().unwrap_or("(unreadable)"),
             record.identity_label(),
         );
     }
+    // The profile of what is about to run. Decides the copy's directory, so a
+    // copy always sits in the dir of the profile it holds.
+    let resolved_profile = resolved_record
+        .as_ref()
+        .map(|r| r.profile)
+        .unwrap_or_else(|| state.config.runner_profile(&managed.config));
     // Publish before the (fallible) copy+spawn below: the provenance describes
     // the artifact we RESOLVED, which is a fact regardless of whether the
     // subsequent copy or process start succeeds — and a failed start is exactly
@@ -4015,7 +4369,9 @@ async fn start_exe_mode_for_runner(
     // (locked previous copy, disk full, AV) instead of silently producing
     // a worse failure mode later.
     let exe_path = {
-        let copy_path = state.config.runner_exe_copy_path(&managed.config);
+        let copy_path = state
+            .config
+            .runner_exe_copy_path_for(&managed.config, resolved_profile);
         // Ensure the copy target's parent dir exists. Supervisor-managed trees
         // only ever materialize `target-pool/`; a tree that has never had a
         // default `cargo build` won't have `target/debug/`, so the copy below
@@ -4103,16 +4459,25 @@ async fn start_exe_mode_for_runner(
     // (it skips the install when absent), so a miss is logged at info, not
     // warned.
     {
-        let local_build_exe = state.config.runner_exe_path();
-        let helper_source = [source_exe.as_path(), local_build_exe.as_path()]
-            .into_iter()
-            .find(|exe| {
-                exe.parent().is_some_and(|d| {
-                    crate::build_monitor::SidecarFile::inspect(&d.join(GIT_CREDENTIAL_EXE_FILENAME))
-                        .is_present()
-                })
+        // The resolved profile's local build dir, then the dev one: an
+        // optimized primary's sidecar build carries the helper beside its
+        // exe, but an LKG or adopted start may not, and a dev `target/debug/`
+        // helper serves every profile.
+        let local_build_exe = state.config.runner_exe_path(resolved_profile);
+        let dev_build_exe = state.config.runner_exe_path(RunnerBuildProfile::Dev);
+        let helper_source = [
+            source_exe.as_path(),
+            local_build_exe.as_path(),
+            dev_build_exe.as_path(),
+        ]
+        .into_iter()
+        .find(|exe| {
+            exe.parent().is_some_and(|d| {
+                crate::build_monitor::SidecarFile::inspect(&d.join(GIT_CREDENTIAL_EXE_FILENAME))
+                    .is_present()
             })
-            .unwrap_or(source_exe.as_path());
+        })
+        .unwrap_or(source_exe.as_path());
         let outcome = deploy_sidecar(helper_source, &exe_path, GIT_CREDENTIAL_EXE_FILENAME);
         report_sidecar_deploy(
             state,
@@ -6861,8 +7226,12 @@ async fn resolve_stop_target_for(
     let listener = crate::process::proc_kill::find_pid_on_port(port)
         .await
         .map_err(|e| e.to_string());
-    let exe_copy = state.config.runner_exe_copy_path(&managed.config);
-    let by_exe = crate::process::proc_kill::find_pids_holding_exe(&exe_copy).await;
+    // Every path this runner may run from: a primary's copy sits in the dir of
+    // the profile it was started in.
+    let mut by_exe = Vec::new();
+    for exe_copy in state.config.runner_exe_identity_paths(&managed.config) {
+        by_exe.extend(crate::process::proc_kill::find_pids_holding_exe(&exe_copy).await);
+    }
     resolve_stop_target(None, None, listener, &by_exe)
 }
 
@@ -6882,8 +7251,21 @@ async fn verify_kill_target(
         // conservative default beats an unwrap.
         StopTarget::NotFound { .. } => PidSource::ListenerProbe,
     };
-    let expected = state.config.runner_exe_copy_path(&managed.config);
     let observed = crate::process::proc_kill::pid_exe_path(pid).await;
+    // Compare against the identity path the target actually runs from when it
+    // is one of this runner's (a primary in either profile dir); otherwise
+    // against the configured copy, which yields the mismatch refusal.
+    let identity = state.config.runner_exe_identity_paths(&managed.config);
+    let expected = observed
+        .as_deref()
+        .and_then(|o| {
+            let o = o.to_string_lossy().to_ascii_lowercase();
+            identity
+                .iter()
+                .find(|p| p.to_string_lossy().to_ascii_lowercase() == o)
+        })
+        .unwrap_or(&identity[0])
+        .clone();
     verify_target_image(&source, observed.as_deref(), &expected)
 }
 
@@ -7543,14 +7925,26 @@ async fn after_stop_seam(runner_id: &str) {
 /// builds in, so it runs under that container's lock
 /// ([`crate::spawn_worktree::SpawnContainerLocks`]), which its caller took
 /// before stopping the primary (`take_origin_main_container`) and holds until
-/// this build returns: `_container` is that guard, so this cannot be called
+/// this build returns: `container` is that guard, so this cannot be called
 /// without it. Unlocked, its `checkout --force` / `reset --hard` could reset a
 /// spawn-test's tree mid-build, a spawn-test could reset this one, and any
 /// sweep could delete the container under this build.
+///
+/// An optimized primary builds the same tree into its own dir instead
+/// ([`crate::process::primary_start::primary_build`]), under the same guard.
 async fn primary_rebuild_from_origin_main(
     state: &SharedState,
-    _container: &crate::spawn_worktree::SpawnContainerGuard,
+    container: &crate::spawn_worktree::SpawnContainerGuard,
 ) -> Result<(), SupervisorError> {
+    use crate::process::primary_start::{primary_build, BuildNeed, PrimaryTree};
+    if crate::build_profile::primary_profile(&state.config) != RunnerBuildProfile::Dev {
+        return primary_build(
+            state,
+            PrimaryTree::OriginMainHeld(container),
+            BuildNeed::Always,
+        )
+        .await;
+    }
     let prepared =
         crate::spawn_worktree::prepare_worktree(&state.config.project_dir, "origin/main").await?;
 
@@ -7591,7 +7985,7 @@ async fn primary_rebuild_from_origin_main(
 /// Only [`SupervisorError::BuildFailed`] is renamed, and its variant is kept,
 /// so the HTTP status the error maps to does not change. Other errors pass
 /// through unchanged.
-fn name_the_primary_rebuild_tree(
+pub(crate) fn name_the_primary_rebuild_tree(
     e: SupervisorError,
     prepared: &crate::spawn_worktree::PreparedWorktree,
 ) -> SupervisorError {
@@ -7898,12 +8292,23 @@ pub struct AdmittedRestart {
     /// primary rebuild asks again when it had to wait for its spawn container
     /// (`take_origin_main_container`).
     force: bool,
-    /// For a primary rebuild, the runner's stops as they stood when the
-    /// restart was admitted, read BEFORE its readiness probe: a stop asked
-    /// after this, that no restart made, abandons the rebuild
-    /// ([`StopsSince`]). `None` for every other restart.
-    yields_to: Option<StopsSince>,
+    /// For a primary, the runner's stops as they stood when the restart was
+    /// admitted, read BEFORE its readiness probe: a stop asked after this, that
+    /// no restart made, abandons a restart that builds ([`StopsSince`]), which
+    /// a no-rebuild restart of an optimized primary with no artifact also does.
+    /// `None` for every other runner.
+    stops_at_admission: Option<StopsSince>,
+    /// See [`restart_runner`]. Set through [`Self::pinned_to`].
+    exe_pin: Option<std::path::PathBuf>,
     started: std::time::Instant,
+}
+
+impl AdmittedRestart {
+    /// This restart, starting exactly `exe_pin` when it is `Some`.
+    fn pinned_to(mut self, exe_pin: Option<std::path::PathBuf>) -> Self {
+        self.exe_pin = exe_pin;
+        self
+    }
 }
 
 /// The front half of [`restart_runner_by_id`]: the automated-source block, the
@@ -7970,7 +8375,7 @@ pub async fn admit_restart(
         }
     };
 
-    // A primary rebuild's baseline for the stops it yields to, read before the
+    // A primary's baseline for the stops a restart that builds yields to, read before the
     // readiness probe below (up to 15 s): a stop asked during that probe is
     // newer than this rebuild. Read here rather than in the HTTP handler, so
     // a stop asked AND latched during the door's dev-action mint, before this
@@ -7979,7 +8384,7 @@ pub async fn admit_restart(
     // `dev_action::expectations`), and such a stop is concurrent with the
     // rebuild request. One that latches after this read moves the time and
     // is seen.
-    let yields_to = if rebuild && managed.config.kind().is_primary() {
+    let stops_at_admission = if managed.config.kind().is_primary() {
         Some(StopsSince::of(&*managed.runner.read().await))
     } else {
         None
@@ -8016,7 +8421,8 @@ pub async fn admit_restart(
         rebuild,
         source,
         force,
-        yields_to,
+        stops_at_admission,
+        exe_pin: None,
         started: restart_start,
     })
 }
@@ -8040,7 +8446,8 @@ pub async fn run_admitted_restart(
         rebuild,
         source,
         force,
-        yields_to,
+        stops_at_admission,
+        exe_pin,
         started: restart_start,
     } = admitted;
     let runner_id = runner_id.as_str();
@@ -8105,7 +8512,9 @@ pub async fn run_admitted_restart(
         build_tree,
         intent,
         force,
-        yields_to,
+        stops_at_admission,
+        StartIntent::of_restart(&source),
+        exe_pin,
         initiated_by,
         &mut acted,
         &stop_removed_entry,
@@ -8412,7 +8821,9 @@ async fn restart_after_gate(
     build_tree: BuildTree,
     intent: CloseIntent,
     force: bool,
-    yields_to: Option<StopsSince>,
+    stops_at_admission: Option<StopsSince>,
+    start_intent: StartIntent,
+    exe_pin: Option<std::path::PathBuf>,
     initiated_by: Option<uuid::Uuid>,
     acted: &mut bool,
     stop_removed_entry: &std::sync::atomic::AtomicBool,
@@ -8432,6 +8843,7 @@ async fn restart_after_gate(
     // inside the stop. The build can last most of an hour, and a stop asked in
     // it is newer than the rebuild whether or not the rebuild had to wait.
     let is_primary = managed.config.kind().is_primary();
+    let yields_to = if rebuild { stops_at_admission } else { None };
     let container_guard = match yields_to {
         Some(since) if build_tree.compiles_origin_main(is_primary) => {
             Some(take_origin_main_container(state, managed, since, force, intent).await?)
@@ -8461,6 +8873,9 @@ async fn restart_after_gate(
         let build_start = std::time::Instant::now();
         match &container_guard {
             Some(container) => primary_rebuild_from_origin_main(state, container).await?,
+            None if is_primary => {
+                crate::process::primary_start::primary_build_live_tree(state).await?
+            }
             None => crate::build_monitor::run_cargo_build(state).await?,
         }
         Some(build_start.elapsed().as_secs_f64())
@@ -8470,6 +8885,28 @@ async fn restart_after_gate(
     // Done with the container: the exe the build produced is in the build
     // slot, and the start below reads nothing from the tree.
     drop(container_guard);
+
+    // An optimized primary with nothing startable builds now, with the old
+    // runner still serving, and a failure leaves it running: nothing has been
+    // stopped. From here such a restart is a rebuild, so it yields to the same
+    // stops and asks the readiness gate again.
+    let mut built = rebuild;
+    let exe = match exe_pin {
+        Some(pin) => StartExe::Pinned(pin),
+        None => match prepare_start_of(state, managed, start_intent).await {
+            Ok(Some(prepared)) => {
+                built |= prepared.built;
+                StartExe::Prepared(prepared.resolved)
+            }
+            Ok(None) => StartExe::Resolve,
+            Err(e) => {
+                *acted = true;
+                return Err(e);
+            }
+        },
+    };
+    *acted = built;
+    let yields_to = if built { stops_at_admission } else { None };
 
     // A stop asked during the build (most of an hour) wins too: the runner is
     // left as that stop left it (stopped), nothing here stops or starts it,
@@ -8488,8 +8925,8 @@ async fn restart_after_gate(
     // the build. Ask again before anything stops. A refusal leaves the old
     // runner running; the exe the build produced stays in its build slot, so a
     // later restart without a rebuild starts it. `force` overrides here as it
-    // did at admission. A restart with no rebuild keeps its one decision.
-    if rebuild {
+    // did at admission. A restart that built nothing keeps its one decision.
+    if built {
         if let Err(e) = crate::restart_readiness::enforce(
             state,
             managed,
@@ -8514,6 +8951,20 @@ async fn restart_after_gate(
                 .await;
             return Err(e);
         }
+    }
+
+    // The chosen exe may have gone since (an LKG dir wiped, a build replacing
+    // it): find out while the old runner still serves.
+    let chosen = match &exe {
+        StartExe::Pinned(path) => Some(path),
+        StartExe::Prepared(resolved) => Some(&resolved.path),
+        StartExe::Resolve => None,
+    };
+    if let Some(path) = chosen.filter(|path| !path.exists()) {
+        return Err(SupervisorError::Process(format!(
+            "restart of runner '{runner_id}' abandoned before its stop: the exe it chose, \
+             {path:?}, is missing. Nothing was stopped; rebuild to repopulate it."
+        )));
     }
 
     // Stop on EVIDENCE OF LIFE, not on `running`. For a user-managed runner
@@ -8567,7 +9018,7 @@ async fn restart_after_gate(
         {
             Err(e @ SupervisorError::RebuildAbandoned(_)) => {
                 // The stop acted on nothing; a build before it did.
-                *acted = rebuild;
+                *acted = built;
                 return Err(rebuild_abandoned(state, e).await);
             }
             stopped => stopped?,
@@ -8588,19 +9039,20 @@ async fn restart_after_gate(
     // Use the `managed` Arc we already hold rather than re-looking-up by id:
     // stopping a `test-*` runner auto-removes its id from `state.runners`, so
     // an id lookup would 404 with "Runner not found" even
-    // though we have the full config in hand. `start_managed_runner`
+    // though we have the full config in hand. `start_runner_from`
     // re-inserts the id its own stop removed (`StartAs::Restart`), so a
     // restart of a *running* temp runner re-spawns on the SAME port instead
     // of stranding it. An entry anything else removed stays removed, and the
     // start fails `RunnerNotFound`. For non-temp runners the id was never
     // removed by the stop, so this is equivalent to the by-id path.
-    start_managed_runner(
+    start_runner_from(
         state,
         managed,
         initiated_by,
         StartAs::Restart {
             removed_by_its_stop,
         },
+        exe,
     )
     .await?;
 
@@ -8631,6 +9083,12 @@ pub async fn stop_runner(state: &SharedState, force: bool) -> Result<(), Supervi
 /// [`BuildTree::LiveWorkingTree`] compiles the live working tree (legacy
 /// `live_tree` behavior). Only consulted on the primary rebuild path inside
 /// [`restart_runner_by_id`].
+///
+/// `exe_pin` starts exactly that exe (the LKG) in place of the one resolution
+/// would pick. It travels with this restart as a value, never through the
+/// runner's shared `source_exe_override`, so a restart that is refused, or one
+/// that overlaps this one, can neither set nor clear it.
+#[allow(clippy::too_many_arguments)]
 pub async fn restart_runner(
     state: &SharedState,
     rebuild: bool,
@@ -8638,6 +9096,7 @@ pub async fn restart_runner(
     force: bool,
     build_tree: BuildTree,
     intent: CloseIntent,
+    exe_pin: Option<std::path::PathBuf>,
     initiated_by: Option<uuid::Uuid>,
 ) -> Result<(), SupervisorError> {
     let primary = state
@@ -8645,17 +9104,10 @@ pub async fn restart_runner(
         .await
         .ok_or_else(|| SupervisorError::Other("No primary runner configured".to_string()))?;
 
-    restart_runner_by_id(
-        state,
-        &primary.config.id,
-        rebuild,
-        source,
-        force,
-        build_tree,
-        intent,
-        initiated_by,
-    )
-    .await
+    let admitted = admit_restart(state, &primary.config.id, rebuild, source, force, intent)
+        .await?
+        .pinned_to(exe_pin);
+    run_admitted_restart(state, admitted, build_tree, intent, initiated_by).await
 }
 
 /// Implementation backing `POST /runners/{id}/rebuild-and-restart` (Item E

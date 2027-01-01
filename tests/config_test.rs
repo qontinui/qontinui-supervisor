@@ -31,6 +31,7 @@ fn test_config_from_fields() {
         ambient_target_dir: qontinui_supervisor::config::AmbientTargetDir::Ignore,
         ambient_coord: qontinui_supervisor::config::AmbientCoord::Ignore,
         ambient_user_dirs: qontinui_supervisor::config::AmbientUserDirs::Ignore,
+        primary_build_profile: Default::default(),
     };
 
     assert!(!config.watchdog_enabled_at_start);
@@ -64,9 +65,11 @@ fn test_config_runner_exe_path() {
         ambient_target_dir: qontinui_supervisor::config::AmbientTargetDir::Ignore,
         ambient_coord: qontinui_supervisor::config::AmbientCoord::Ignore,
         ambient_user_dirs: qontinui_supervisor::config::AmbientUserDirs::Ignore,
+        primary_build_profile: Default::default(),
     };
 
-    let exe_path = config.runner_exe_path();
+    let exe_path =
+        config.runner_exe_path(qontinui_supervisor::build_profile::RunnerBuildProfile::Dev);
     // Platform-aware: `qontinui-runner.exe` on Windows, bare `qontinui-runner`
     // on macOS/Linux. Asserting the literal `.exe` here would fail the
     // Linux-only merge gate for exactly the reason `RUNNER_BIN_NAME` exists.
@@ -99,6 +102,7 @@ fn test_config_runner_npm_dir() {
         ambient_target_dir: qontinui_supervisor::config::AmbientTargetDir::Ignore,
         ambient_coord: qontinui_supervisor::config::AmbientCoord::Ignore,
         ambient_user_dirs: qontinui_supervisor::config::AmbientUserDirs::Ignore,
+        primary_build_profile: Default::default(),
     };
 
     let npm_dir = config.runner_npm_dir();

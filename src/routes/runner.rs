@@ -600,6 +600,7 @@ pub async fn rebuild_when_idle(
                 false,
                 REBUILD_WHEN_IDLE_TREE,
                 manager::CloseIntent::Kill,
+                None,
                 Some(exec_record.action_id),
             )
             .await;
@@ -665,32 +666,6 @@ pub async fn rebuild_when_idle(
         .into_response())
 }
 
-/// The guard that takes the primary's transient LKG `source_exe_override` off
-/// again, armed by [`restart_runner`] the moment it writes the override.
-///
-/// On the normal path (`run_now`) the restart has returned, so its start has
-/// resolved its exe, and the override comes off at once. Waiting for the lifecycle
-/// lock there would couple the answer to whatever holds it next: a stop queued
-/// behind the restart's start would hold the route for the length of that stop and
-/// leave its health wait polling a stopped runner. On a client hanging up the guard
-/// is dropped and runs on its own task while the restart's start may still be under
-/// way on its own task too, so only that cleanup first waits for the primary's
-/// lifecycle lock, which the start holds until it has resolved and copied its exe.
-/// Without the wait the start would launch the fresh exe the risk model routed away
-/// from.
-fn lkg_override_guard(
-    primary: std::sync::Arc<crate::state::ManagedRunner>,
-) -> manager::CleanupIfDropped {
-    let (now, if_dropped) = (primary.clone(), primary);
-    manager::CleanupIfDropped::new(async move {
-        *now.source_exe_override.write().await = None;
-    })
-    .if_dropped_run(async move {
-        let _lifecycle = if_dropped.lifecycle.lock().await;
-        *if_dropped.source_exe_override.write().await = None;
-    })
-}
-
 pub async fn restart_runner(
     State(state): State<SharedState>,
     Query(wait_q): Query<StartWaitQuery>,
@@ -713,7 +688,29 @@ pub async fn restart_runner(
     // an in-place restart is a `restart`-kind action. The attribution watcher
     // (spawned inside `mint_primary_action`) folds the verdict in after the
     // per-kind window and writes it back for `GET /actions/{id}/outcome`.
-    let action_kind = if rebuild {
+    //
+    // A no-rebuild restart of an optimized primary with nothing startable
+    // BUILDS before it starts (`primary_start`), so it is filed as the build it
+    // is: a `restart` window would close ~30 s in, mid-compile, and record a
+    // verdict about an action that had not happened yet.
+    //
+    // Decided AFTER the pin it can be decided from: an explicit
+    // `use_lkg: true` with that profile's LKG on disk pins the artifact, and a
+    // pinned restart prepares (and so builds) nothing. The automatic risk
+    // bias (`use_lkg: null` + `risk.route_lkg`) cannot be known here — the
+    // risk is assessed for the action kind this decides — so when it pins, a
+    // restart filed as `build` builds nothing; its window still closes on
+    // the run result recorded below, not on a guess.
+    let explicit_lkg_pin = body.use_lkg == Some(true)
+        && crate::state::lkg_on_disk(
+            &state.config,
+            crate::build_profile::primary_profile(&state.config),
+        )
+        .is_some();
+    let cold_build = !rebuild
+        && !explicit_lkg_pin
+        && crate::process::primary_start::primary_start_needs_build(&state).await;
+    let action_kind = if rebuild || cold_build {
         ActionKind::Build
     } else {
         ActionKind::Restart
@@ -723,10 +720,15 @@ pub async fn restart_runner(
         action_kind,
         // `;handoff=true` only when set, so a non-handoff action's label is
         // unchanged.
-        if body.handoff {
-            format!("rebuild={};force={};handoff=true", rebuild, body.force)
-        } else {
-            format!("rebuild={};force={}", rebuild, body.force)
+        {
+            let mut digest = format!("rebuild={};force={}", rebuild, body.force);
+            if body.handoff {
+                digest.push_str(";handoff=true");
+            }
+            if cold_build {
+                digest.push_str(";cold_build=true");
+            }
+            digest
         },
         None,
         None,
@@ -787,6 +789,7 @@ pub async fn restart_runner(
                     force,
                     build_tree,
                     intent,
+                    None,
                     Some(exec_record.action_id),
                 )
                 .await
@@ -995,44 +998,39 @@ pub async fn restart_runner(
         Some(explicit) => explicit,
         None => minted.risk.route_lkg,
     };
-    // Track whether we set a transient override so we can clear it after the
-    // restart, keeping the bias scoped to THIS restart (later restarts re-decide
-    // from fresh predictions rather than inheriting a sticky pin). The guard
-    // (`lkg_override_guard`) is armed the moment the override is written, so it
-    // comes off on every exit, a client hanging up included: left in place,
-    // every later start of the primary would launch the LKG exe.
-    let mut lkg_override: Option<manager::CleanupIfDropped> = None;
+    //
+    // The pin is a value this restart carries (`manager::restart_runner`'s
+    // `exe_pin`), never a write to the runner's shared `source_exe_override`:
+    // it cannot outlive this restart, a client hanging up leaves nothing to
+    // clear, and a concurrent restart can neither set nor drop it. The LKG is
+    // the one of the primary's own build profile.
+    let mut exe_pin: Option<std::path::PathBuf> = None;
     if want_lkg {
-        let lkg_exe = state.config.lkg_exe_path();
-        if lkg_exe.exists() {
-            if let Some(primary) = state.get_primary().await {
-                *primary.source_exe_override.write().await = Some(lkg_exe.clone());
-                lkg_override = Some(lkg_override_guard(primary));
-                let reason = if body.use_lkg == Some(true) {
-                    "operator-requested (use_lkg:true)"
-                } else {
-                    "high-risk prediction (auto-bias)"
-                };
-                let msg = format!(
-                    "Restart biased to last-known-good binary {lkg_exe:?} — {reason}; \
-                     pass use_lkg:false to opt out"
-                );
-                tracing::warn!("{msg}");
-                state
-                    .logs
-                    .emit(LogSource::Supervisor, LogLevel::Warn, msg)
-                    .await;
-            }
-        } else if minted.risk.route_lkg || body.use_lkg == Some(true) {
+        let profile = crate::build_profile::primary_profile(&state.config);
+        if let Some((_, lkg_exe)) = crate::state::lkg_on_disk(&state.config, profile) {
+            let reason = if body.use_lkg == Some(true) {
+                "operator-requested (use_lkg:true)"
+            } else {
+                "high-risk prediction (auto-bias)"
+            };
+            let msg = format!(
+                "Restart biased to last-known-good binary {lkg_exe:?} — {reason}; pass \
+                 use_lkg:false to opt out"
+            );
+            tracing::warn!("{msg}");
+            state
+                .logs
+                .emit(LogSource::Supervisor, LogLevel::Warn, msg)
+                .await;
+            exe_pin = Some(lkg_exe);
+        } else {
             // Wanted LKG but none exists — surface it rather than silently
-            // running the freshest slot exe under known high risk.
+            // running the freshest exe under known high risk.
             let msg = format!(
                 "Restart wanted the last-known-good binary (risk_route_lkg={}, \
-                 use_lkg={:?}) but no LKG exe exists at {:?}; proceeding with the \
-                 freshest slot exe",
-                minted.risk.route_lkg,
-                body.use_lkg,
-                state.config.lkg_exe_path()
+                 use_lkg={:?}) but no {profile} LKG exe exists; proceeding with the \
+                 freshest exe",
+                minted.risk.route_lkg, body.use_lkg,
             );
             tracing::warn!("{msg}");
             state
@@ -1042,6 +1040,7 @@ pub async fn restart_runner(
         }
     }
 
+    let lkg_pinned = exe_pin.is_some();
     let restart_result = manager::restart_runner(
         &state,
         false,
@@ -1049,21 +1048,11 @@ pub async fn restart_runner(
         body.force,
         body.build_tree(),
         body.close_intent(),
+        exe_pin,
         Some(action_record.action_id),
     )
     .await;
 
-    // Clear the transient LKG override so the bias does not leak into the next
-    // restart (which re-evaluates risk from fresh predictions). On this path the
-    // runner has already resolved + copied its exe, since `restart_runner` has
-    // returned, so clearing now does not affect the just-started process, and the
-    // guard does not wait on the lifecycle lock here. Had the client hung up
-    // instead, the guard's own task would wait for that lock first
-    // (`lkg_override_guard`).
-    let lkg_pinned = lkg_override.is_some();
-    if let Some(lkg_override) = lkg_override {
-        lkg_override.run_now().await;
-    }
     // S3: a restart that ran the LKG exe is a `restart_lkg` trial. Decided only
     // now, once the start has run: a readiness refusal or a failed start ran no
     // exe and stays a `restart`. Still before any run result is recorded on the
@@ -1247,6 +1236,30 @@ pub async fn reset_build(
         }
     }
 
+    // The primary's own build slot is not one of the pool's `slots`, so it is
+    // listed only when it was stuck.
+    if let Some(prior) = state.build_pool.primary_slot.busy.write().await.take() {
+        cleared_count += 1;
+        let elapsed_secs = (now - prior.started_at).num_seconds().max(0);
+        let msg = format!(
+            "Build reset: forcibly cleared the primary build slot (requester_id={:?}, \
+             elapsed_secs={})",
+            prior.requester_id, elapsed_secs
+        );
+        tracing::warn!("{msg}");
+        state
+            .logs
+            .emit(LogSource::Supervisor, LogLevel::Warn, msg)
+            .await;
+        slots_cleared.push(serde_json::json!({
+            "id": "primary",
+            "was_busy": true,
+            "prior_requester_id": prior.requester_id,
+            "rebuild_kind": prior.rebuild_kind,
+            "elapsed_secs": elapsed_secs,
+        }));
+    }
+
     let legacy_flag_was_set = {
         let mut build = state.build.write().await;
         let was = build.build_in_progress;
@@ -1397,14 +1410,25 @@ pub async fn fix_and_rebuild(
         None,
         async move {
             let _run_guard = exec_guard;
-            match crate::build_monitor::run_cargo_build(&exec_state).await {
+            // An optimized primary starts from its own dir, so that is where
+            // this builds, or "restart to apply" would apply nothing.
+            let profile = crate::build_profile::primary_profile(&exec_state.config);
+            let applied = if profile == crate::build_profile::RunnerBuildProfile::Dev {
+                "Runner rebuilt (restart manually to apply)".to_string()
+            } else {
+                format!(
+                    "Runner rebuilt into target-pool/primary/{profile}/; POST /runner/restart \
+                     (no rebuild) applies it"
+                )
+            };
+            match crate::process::primary_start::primary_build_live_tree(&exec_state).await {
                 Ok(()) => {
                     exec_record.record_run_result(ActionRunResult::Ran);
                     (
                         StatusCode::OK.as_u16(),
                         serde_json::json!({
                             "status": "ok",
-                            "message": "Runner rebuilt (restart manually to apply)"
+                            "message": applied,
                         }),
                     )
                 }
@@ -2536,58 +2560,6 @@ mod tests {
         }
     }
 
-    /// The LKG guard waits out a start that holds the primary's lifecycle lock only
-    /// when it is dropped (a client hanging up, so the cleanup runs on its own task
-    /// while the restart's start may still be resolving its exe). The test's lock
-    /// stands in for that start; cleared before it lets go, the start would launch
-    /// the fresh exe. Through `run_now` the restart has returned, so the override
-    /// comes off at once whoever holds the lock: the lock then stands in for a stop
-    /// queued behind the restart's start, which the route must not wait out.
-    #[tokio::test]
-    async fn the_lkg_override_waits_out_a_start_only_when_its_guard_is_dropped() {
-        let lkg = PathBuf::from("/lkg/qontinui-runner");
-        let primary = Arc::new(crate::state::ManagedRunner::new(
-            RunnerConfig::default_primary(),
-            false,
-        ));
-        let pinned = || async { primary.source_exe_override.read().await.clone() };
-
-        // Dropped: the override stays while the lock is held, and comes off after.
-        *primary.source_exe_override.write().await = Some(lkg.clone());
-        let start = primary.lifecycle.lock().await;
-        drop(lkg_override_guard(primary.clone()));
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(
-            pinned().await,
-            Some(lkg.clone()),
-            "dropped: the override came off while a start held the lock"
-        );
-        drop(start);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while pinned().await.is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "dropped: the override never came off"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        // `run_now`: the override comes off at once, with the lock still held.
-        *primary.source_exe_override.write().await = Some(lkg.clone());
-        let queued_stop = primary.lifecycle.lock().await;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            lkg_override_guard(primary.clone()).run_now(),
-        )
-        .await
-        .expect("run_now waited on the lifecycle lock a queued stop holds");
-        assert_eq!(pinned().await, None, "run_now left the override in place");
-        drop(queued_stop);
-    }
-
     /// The success arm of the S3 re-key, pinned at source level because no
     /// route test reaches a started primary: the no-rebuild restart re-keys
     /// through `record_lkg_treatment(&action_record, lkg_pinned,
@@ -2595,12 +2567,11 @@ mod tests {
     /// and before the first thing on that path that records the action's run
     /// result (`answer_failure`, `record_run_result`, `record_start_verdict`):
     /// the watcher's window closes on that result, and a re-key after it could
-    /// reach coord as `restart`. `lkg_pinned` must be derived from
-    /// `lkg_override`, the guard armed only where the LKG override is written,
-    /// which takes the override off again on every exit, a client hanging up
-    /// included. Fails if the call is removed, passes a constant, or moves after
-    /// a result is recorded, if `lkg_pinned` stops tracking the override, or if
-    /// the override is cleared other than through that guard.
+    /// reach coord as `restart`. `lkg_pinned` must be derived from `exe_pin`,
+    /// the value handed to the restart, and the route must never write the
+    /// runner's shared `source_exe_override`. Fails if the call is removed,
+    /// passes a constant, or moves after a result is recorded, or if
+    /// `lkg_pinned` stops tracking the pin.
     #[test]
     fn the_restart_handler_rekeys_a_started_lkg_restart_before_recording_its_result() {
         let squeezed: String = crate::source_scan::fn_body(
@@ -2611,60 +2582,28 @@ mod tests {
         .split_whitespace()
         .collect();
 
-        // `lkg_pinned` is set exactly where the override is written to the LKG
-        // exe, by the guard that clears it again.
-        let write = "*primary.source_exe_override.write().await=Some(lkg_exe.clone());";
-        let pinned = "lkg_override=Some(lkg_override_guard(primary));";
-        let write_at = squeezed.find(write).expect("the LKG override is written");
-        let pinned_at = squeezed
-            .find(pinned)
-            .expect("lkg_override records the pin and clears it");
-        assert_eq!(
-            squeezed.matches(pinned).count(),
-            1,
-            "one place records the pin"
-        );
-        assert_eq!(
-            squeezed.matches("lkg_override=").count(),
-            1,
-            "lkg_override is assigned only where the override is written"
-        );
-        assert_eq!(
-            squeezed.matches("source_exe_override.write()").count(),
-            1,
-            "the override is written once and cleared only by its guard"
-        );
-        let guard: String = crate::source_scan::fn_body(
-            crate::source_scan::production_span(include_str!("runner.rs")),
-            "fn lkg_override_guard(",
-        )
-        .expect("lkg_override_guard exists")
-        .split_whitespace()
-        .collect();
-        let now = guard
-            .find("CleanupIfDropped::new(asyncmove{*now.source_exe_override.write().await=None;})")
-            .unwrap_or_else(|| panic!("run_now must clear the override at once: {guard}"));
-        let if_dropped = guard
-            .find(".if_dropped_run(asyncmove{let_lifecycle=if_dropped.lifecycle.lock().await;*if_dropped.source_exe_override.write().await=None;})")
-            .expect("a dropped guard clears the override only once it holds the lifecycle lock");
-        assert!(now < if_dropped, "{guard}");
         assert!(
-            write_at < pinned_at,
-            "the pin is recorded after the override is written"
+            !squeezed.contains("source_exe_override.write()"),
+            "the pin is this restart's own value, not a write to shared state"
         );
-        assert!(
-            squeezed.contains("letlkg_pinned=lkg_override.is_some();"),
-            "lkg_pinned must be derived from the override being written"
+        assert_eq!(
+            squeezed.matches("exe_pin=Some(lkg_exe);").count(),
+            1,
+            "one place pins the LKG"
         );
+        let derived = squeezed
+            .find("letlkg_pinned=exe_pin.is_some();")
+            .expect("lkg_pinned is derived from the pin");
         let restarted_at = squeezed
             .find("letrestart_result=manager::restart_runner(")
             .expect("the synchronous restart");
-        let cleared_at = squeezed
-            .find("lkg_override.run_now().await;")
-            .expect("the guard runs on the normal path");
+        assert!(derived < restarted_at);
         assert!(
-            restarted_at < cleared_at,
-            "the override comes off once the restart has returned"
+            squeezed[restarted_at..]
+                .split(".await")
+                .next()
+                .is_some_and(|call| call.contains(",exe_pin,")),
+            "the restart is handed the pin"
         );
 
         // On the synchronous path: the re-key follows the start and precedes

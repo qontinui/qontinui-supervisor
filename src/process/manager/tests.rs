@@ -2491,6 +2491,10 @@ fn start_gate_non_temp_override_refuses_with_recovery() {
         msg.contains("POST /runner/fix-and-rebuild"),
         "missing recovery: {msg}"
     );
+    assert!(
+        msg.contains(r#"POST /runner/restart {"rebuild": true}"#),
+        "missing the primary's recovery: {msg}"
+    );
     // Maps to a 500 through existing start-failure plumbing.
     assert_eq!(
         err.to_status_body().0,
@@ -2605,6 +2609,8 @@ fn resolved(
         mtime,
         provenance,
         unverified_warning: None,
+        profile: crate::build_profile::RunnerBuildProfile::Dev,
+        profile_fallback: None,
     }
 }
 
@@ -2980,6 +2986,8 @@ fn an_adopted_local_build_passes_the_unverified_exe_gate() {
             origin: ExeOrigin::AdoptedLocalBuild(TargetDirSource::WorkspaceDefault),
             provenance: Some(p),
             unverified_warning: None,
+            profile: crate::build_profile::RunnerBuildProfile::Dev,
+            profile_fallback: None,
         };
         assert_eq!(
             unverified_exe_gate(false, &resolved).expect("must not refuse an adopted build"),
@@ -4664,8 +4672,8 @@ fn every_minted_start_names_its_action() {
     for (sig, call, arg) in [
         (
             "pub async fn restart_runner(",
-            "restart_runner_by_id(",
-            "initiated_by,)",
+            "run_admitted_restart(",
+            "initiated_by)",
         ),
         (
             "pub async fn restart_runner_by_id(",
@@ -4679,7 +4687,7 @@ fn every_minted_start_names_its_action() {
         ),
         (
             "async fn restart_after_gate(",
-            "start_managed_runner(",
+            "start_runner_from(",
             "initiated_by,",
         ),
     ] {
@@ -6788,8 +6796,8 @@ async fn a_primary_rebuild_takes_its_stop_baseline_at_admission_before_its_probe
     .split_whitespace()
     .collect();
     let read = body
-        .find("letyields_to=ifrebuild&&managed.config.kind().is_primary(){Some(StopsSince::of(")
-        .expect("admit_restart reads the baseline for every primary rebuild");
+        .find("letstops_at_admission=ifmanaged.config.kind().is_primary(){Some(StopsSince::of(")
+        .expect("admit_restart reads the baseline for every primary restart");
     let probe = body
         .find("crate::restart_readiness::enforce(")
         .expect("admit_restart's readiness probe");
@@ -6874,8 +6882,7 @@ fn both_restarts_read_what_their_stop_removed_before_their_rebuild() {
     );
 }
 
-/// What no unit test can drive, at source level. The primary route's LKG override
-/// comes off through a guard armed as it goes on. A named runner's settings row sits on
+/// What no unit test can drive, at source level. A named runner's settings row sits on
 /// the detached task with its start. A kill alerts only once it has happened. The
 /// stop request is carried under the runner lock, before that lock's flag is cleared.
 #[test]
@@ -6899,25 +6906,6 @@ fn what_must_follow_a_start_or_a_kill_is_wired() {
             last += at + mark.len();
         }
     };
-    scan(
-        &["routes", "runner.rs"],
-        "pub async fn restart_runner(",
-        &[
-            "*primary.source_exe_override.write().await=Some(lkg_exe.clone());",
-            "lkg_override=Some(lkg_override_guard(primary));",
-            "manager::restart_runner(",
-            "lkg_override.run_now().await;",
-        ],
-    );
-    scan(
-        &["routes", "runner.rs"],
-        "fn lkg_override_guard(",
-        &[
-            "manager::CleanupIfDropped::new(asyncmove{*now.source_exe_override.write().await=None;})",
-            ".if_dropped_run(asyncmove{let_lifecycle=if_dropped.lifecycle.lock().await;",
-            "*if_dropped.source_exe_override.write().await=None;",
-        ],
-    );
     scan(
         &["routes", "runners.rs"],
         "pub async fn spawn_named(",
@@ -9459,7 +9447,7 @@ fn a_start_reads_the_shutdown_latch_under_its_lock_and_clears_the_old_verdict() 
         .find("*managed.isolation.write().await = None;")
         .expect("a start clears the previous spawn's isolation verdict");
     let spawn_call = start
-        .find("start_exe_mode_for_runner(state, managed, crash_restart)")
+        .find("start_exe_mode_for_runner(state, managed, crash_restart, exe)")
         .expect("start_managed_runner spawns through start_exe_mode_for_runner");
     assert!(
         reset < spawn_call,

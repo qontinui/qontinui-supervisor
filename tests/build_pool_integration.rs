@@ -34,6 +34,7 @@ fn pool_test_config(pool_size: usize) -> SupervisorConfig {
         ambient_target_dir: qontinui_supervisor::config::AmbientTargetDir::Ignore,
         ambient_coord: qontinui_supervisor::config::AmbientCoord::Ignore,
         ambient_user_dirs: qontinui_supervisor::config::AmbientUserDirs::Ignore,
+        primary_build_profile: Default::default(),
     }
 }
 
