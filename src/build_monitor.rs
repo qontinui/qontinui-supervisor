@@ -21,10 +21,12 @@ use std::sync::Arc;
 /// Directories under a slot's `CARGO_TARGET_DIR` whose mtime moves whenever
 /// cargo/rustc produces something. On NTFS (and every filesystem we run on) a
 /// directory's mtime is bumped when an entry is created, renamed or removed,
-/// so a handful of `stat`s answers "did this build produce a new artifact"
-/// without walking a GB-scale tree.
+/// so directory mtimes answer "did this build produce a new artifact"
+/// without statting every file in a GB-scale tree. Writes deeper down are
+/// picked up through [`nested_output_dirs`].
 ///
-/// `deps` and `incremental` are the load-bearing two: during the multi-minute
+/// In the shared layout `deps` and `incremental` are the load-bearing two
+/// (per-unit builds use `build/<pkg>/<hash>/out` for `deps`): during the multi-minute
 /// single-`rustc` compile of the runner's bin crate cargo prints nothing, but
 /// codegen units land in `deps/` and the incremental session dir keeps
 /// filling. That is precisely the window in which the old wall-clock cap
@@ -5006,7 +5008,7 @@ pub async fn cleanup_stale_slot_locks(state: &crate::state::SharedState) {
     for slot in &slots {
         sweep_slot_for_stale_locks(slot, supervisor_started_at).await;
         // Cargo's per-unit layout has no `.fingerprint/` to miss.
-        if !has_per_unit_fingerprints(&slot.target_dir.join("debug")) {
+        if !has_per_unit_fingerprints(&slot.artifact_dir()) {
             check_slot_fingerprint(slot).await;
         }
     }
