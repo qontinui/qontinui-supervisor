@@ -675,7 +675,8 @@ pub async fn list_runners(
         // (running binary is newer than or equal to the newest slot within a
         // 30s jitter threshold). `Some` means a fresher build is sitting in a
         // pool slot — the dashboard surfaces this as a yellow "stale binary"
-        // badge prompting the user to restart. File-stat only, swallows I/O
+        // badge prompting the user to restart. File stats, plus one process
+        // lookup for a runner this supervisor did not start; swallows I/O
         // errors — this is strictly informational and must never block the
         // listing.
         let stale_binary = manager::stale_binary_for_runner(&state, managed).await;

@@ -6740,7 +6740,7 @@ async fn a_restarts_stop_yields_under_its_lock_to_a_stop_asked_while_it_waited()
 /// A primary rebuild's baseline is read at admission, BEFORE its readiness
 /// probe, whatever tree it builds and whether or not it will wait for its
 /// container: a stop asked during that probe is newer than the rebuild
-/// (finding 0d218fea, round 3). Any other restart carries none.
+/// (finding 0d218fea, round 3).
 #[tokio::test]
 async fn a_primary_rebuild_takes_its_stop_baseline_at_admission_before_its_probe() {
     let (state, _root) = restart_test_state();
@@ -6757,7 +6757,9 @@ async fn a_primary_rebuild_takes_its_stop_baseline_at_admission_before_its_probe
     )
     .await
     .expect("an unprotected, stopped primary is admitted");
-    assert_eq!(no_rebuild.yields_to, None, "a restart that builds nothing");
+    // Carried by every primary restart: one that rebuilds nothing may still
+    // build, when an optimized primary has nothing startable.
+    assert!(no_rebuild.stops_at_admission.is_some());
 
     let admitted = admit_restart(
         &state,
@@ -6770,7 +6772,7 @@ async fn a_primary_rebuild_takes_its_stop_baseline_at_admission_before_its_probe
     .await
     .expect("an unprotected, stopped primary is admitted");
     let since = admitted
-        .yields_to
+        .stops_at_admission
         .expect("a primary rebuild carries a baseline");
     assert!(since.abandons(&*managed.runner.read().await).is_ok());
     managed.runner.write().await.stop_asks += 1;
@@ -8753,6 +8755,7 @@ async fn a_committed_trial_is_dated_at_its_commit() {
         crate::dev_action::ActionKind::Restart,
         "test".to_string(),
         None,
+        crate::build_profile::RunnerBuildProfile::Dev,
     )
     .await;
     // Past any clock granularity, so a stamp taken at preparation cannot

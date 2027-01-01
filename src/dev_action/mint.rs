@@ -19,6 +19,7 @@ use std::time::Duration;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use crate::build_profile::RunnerBuildProfile;
 use crate::coord_client::coord_base;
 use crate::dev_action::policy::{self, assess_route_lkg_shadow};
 use crate::dev_action::{
@@ -113,15 +114,22 @@ pub async fn mint_action(
     targets: AttributionTargets,
     backstop_override: Option<Duration>,
 ) -> MintedAction {
-    let prepared = prepare_action(state, kind, params_digest, requester_id).await;
+    // A primary may start from another artifact store than every other runner.
+    let profile = targets
+        .managed
+        .as_ref()
+        .map_or(RunnerBuildProfile::Dev, |m| {
+            state.config.runner_profile(&m.config)
+        });
+    let prepared = prepare_action(state, kind, params_digest, requester_id, profile).await;
     commit_action(state, prepared, targets, backstop_override).await
 }
 
 /// Evaluate a dev-action trial of `kind` without storing it.
 ///
 /// State evaluation includes `LEGACY_EXE_FALLBACK` through a cheap
-/// `resolve_source_exe_with_origin` probe of the slot a start WOULD deploy; a
-/// resolution error leaves it unevaluated, so the state surfaces as `Unknown`
+/// `resolve_source_exe_with_origin` probe of the exe a start WOULD deploy in
+/// `profile`, the target runner's build profile; a resolution error leaves it unevaluated, so the state surfaces as `Unknown`
 /// rather than a false `False`. Resolution reads facts already in memory, so
 /// this stays off the blocking path.
 ///
@@ -143,8 +151,9 @@ pub async fn prepare_action(
     kind: ActionKind,
     params_digest: String,
     requester_id: Option<String>,
+    profile: RunnerBuildProfile,
 ) -> PreparedAction {
-    let slot_resolution = match manager::resolve_source_exe_with_origin(state).await {
+    let slot_resolution = match manager::resolve_source_exe_with_origin(state, profile).await {
         Ok((origin, _)) => SlotResolution::Resolved(origin),
         Err(_) => SlotResolution::NotEvaluated,
     };
