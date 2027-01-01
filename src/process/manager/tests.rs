@@ -4503,9 +4503,18 @@ fn the_lifecycle_lock_spans_the_start_and_the_stop() {
     // The start takes the lock in the caller's future, so a caller that goes away
     // while queued abandons it, and moves the guard onto the task that runs the body,
     // which takes no other.
-    let start = body_of("pub async fn start_managed_runner(");
+    //
+    // What the start runs is decided before the lock: an optimized primary may
+    // have to build first, and a stop must not wait for that build.
+    let sig = "pub async fn start_managed_runner(";
     in_order(
-        "start_managed_runner",
+        sig,
+        &body_of(sig),
+        &["exe_for_start(", "start_runner_from("],
+    );
+    let start = body_of("async fn start_runner_from(");
+    in_order(
+        "start_runner_from",
         &start,
         &[
             "letlifecycle=managed.lifecycle.clone().lock_owned().await;",
@@ -4531,7 +4540,7 @@ fn the_lifecycle_lock_spans_the_start_and_the_stop() {
     assert_eq!(
         src.matches("start_holding_the_lifecycle_lock(").count(),
         2,
-        "only start_managed_runner's task runs the body"
+        "only start_runner_from's task runs the body"
     );
 
     let stop = body_of("async fn stop_runner_as(");
@@ -4574,6 +4583,8 @@ fn the_lifecycle_lock_spans_the_start_and_the_stop() {
 
     for sig in [
         "async fn monitor_runner_process_exit_inner(",
+        "pub async fn start_managed_runner(",
+        "async fn exe_for_start(",
         "async fn restart_after_gate(",
         "pub async fn restart_runner_by_id(",
         "pub async fn admit_restart(",
@@ -4865,6 +4876,7 @@ fn no_production_start_goes_unminted() {
         .collect();
     for needle in [
         "start_managed_runner(",
+        "start_runner_from(",
         "record_spawn_in_registry(",
         "restart_after_gate(",
         "restart_runner_by_id(",
@@ -5056,7 +5068,8 @@ async fn the_completed_trial(state: &SharedState) -> Arc<crate::dev_action::Acti
 /// The crash watchdog's start is a `spawn` trial under the `crash_watchdog`
 /// requester, and a start that fails lands its own error on the trial. A dead
 /// primary whose `started_at` is still the exited spawn's passes the
-/// supersession check and fails at exe resolution, so nothing is started.
+/// supersession check and fails at exe resolution (nothing here can be built or
+/// fallen back to), so nothing is started.
 #[tokio::test]
 async fn crash_watchdog_start_mints_a_spawn_with_crash_watchdog_initiator() {
     let (state, _root) = restart_test_state();
@@ -5066,7 +5079,7 @@ async fn crash_watchdog_start_mints_a_spawn_with_crash_watchdog_initiator() {
 
     let result = crash_watchdog_start(&state, &managed, exited_spawned_at, 2).await;
     assert!(
-        matches!(&result, Err(SupervisorError::Process(m)) if m.contains("exe not found")),
+        matches!(&result, Err(SupervisorError::Process(m)) if m.contains("no dev artifact to fall back to")),
         "the start must fail at exe resolution, past the supersession check: {result:?}"
     );
 
@@ -5132,7 +5145,7 @@ async fn boot_start_mints_a_spawn_with_boot_start_initiator() {
 
     let result = boot_start_runner(&state, &managed.config.id).await;
     assert!(
-        matches!(&result, Err(SupervisorError::Process(m)) if m.contains("exe not found")),
+        matches!(&result, Err(SupervisorError::Process(m)) if m.contains("no dev artifact to fall back to")),
         "{result:?}"
     );
 
@@ -5323,6 +5336,13 @@ async fn a_superseded_crash_restart_says_so_and_logs_no_failure() {
     let (state, managed, _root) = armed_primary().await;
     let exited = chrono::Utc::now();
     managed.runner.write().await.started_at = Some(exited);
+    // A built primary, so the restart waits on the lock below instead of failing
+    // before it for want of anything to start. Never run: the stop wins.
+    let exe = state
+        .config
+        .primary_exe_path(crate::build_profile::primary_profile(&state.config));
+    std::fs::create_dir_all(exe.parent().expect("a build dir")).expect("mkdir");
+    std::fs::write(&exe, b"stub").expect("write the primary exe");
 
     let holder = managed.lifecycle.lock().await;
     maybe_crash_restart(&state, &managed, false, false, exited).await;
@@ -6378,18 +6398,25 @@ fn the_primary_rebuild_takes_its_spawn_container_before_the_stop_and_holds_it_th
             // reaches the stop, so it leaves the old runner running.
             "primary_rebuild_from_origin_main(state,container).await?",
             "drop(container_guard);",
+            // An optimized primary with nothing startable builds here, still
+            // before the stop, and is a rebuild from then on.
+            "letmutbuilt=rebuild;",
+            "prepare_start_of(state,managed,start_intent).await",
+            "letyields_to=ifbuilt{stops_at_admission}else{None};",
             "ifletSome(since)=yields_to{",
             "since.abandons(&*managed.runner.read().await);",
             "returnErr(rebuild_abandoned(state,e).await);",
             // The admission verdict is stale after the build: asked again
             // before anything stops.
-            "ifrebuild{ifletErr(e)=crate::restart_readiness::enforce(state,managed,crate::restart_readiness::GateAction::Restart,force,intent,).await",
+            "ifbuilt{ifletErr(e)=crate::restart_readiness::enforce(state,managed,crate::restart_readiness::GateAction::Restart,force,intent,).await",
             "returnErr(e);",
+            // The exe the start will run is still there.
+            "chosen.filter(|path|!path.exists())",
             // Then the swap: stop, start.
             "restart_should_stop(",
             "StopCause::Restart{yields_to},",
-            "Err(e@SupervisorError::RebuildAbandoned(_))=>{*acted=rebuild;",
-            "start_managed_runner(",
+            "Err(e@SupervisorError::RebuildAbandoned(_))=>{*acted=built;",
+            "start_runner_from(",
         ],
     );
     let code: String = crate::source_scan::code_only(body_of(sig))
@@ -6434,8 +6461,12 @@ fn the_primary_rebuild_takes_its_spawn_container_before_the_stop_and_holds_it_th
     let sig = "async fn primary_rebuild_from_origin_main(";
     let rebuild = squeezed(body_of(sig));
     assert!(
-        rebuild.contains("_container:&crate::spawn_worktree::SpawnContainerGuard"),
+        rebuild.contains("container:&crate::spawn_worktree::SpawnContainerGuard"),
         "{sig} must take the guard its caller holds"
+    );
+    assert!(
+        rebuild.contains("PrimaryTree::OriginMainHeld(container),"),
+        "{sig} must tell an optimized build that the container is already held"
     );
     assert!(
         !rebuild.contains("take_spawn_container_lock("),
@@ -9419,13 +9450,13 @@ fn a_start_reads_the_shutdown_latch_under_its_lock_and_clears_the_old_verdict() 
     // The lock is taken before the body runs, and its guard moves onto the task
     // that runs it; `the_lifecycle_lock_spans_the_start_and_the_stop` pins that
     // the guard is held for the whole body.
-    let outer = manager_fn_body("pub async fn start_managed_runner(");
+    let outer = manager_fn_body("async fn start_runner_from(");
     let taken = outer
         .find("managed.lifecycle.clone().lock_owned().await")
-        .expect("start_managed_runner takes the lifecycle lock");
+        .expect("start_runner_from takes the lifecycle lock");
     let body_runs = outer
         .find("start_holding_the_lifecycle_lock(")
-        .expect("start_managed_runner runs the start's body");
+        .expect("start_runner_from runs the start's body");
     assert!(
         taken < body_runs,
         "the shutdown latch is read UNDER the lifecycle lock, which the sweep waits for: \

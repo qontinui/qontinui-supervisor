@@ -1989,16 +1989,20 @@ mod tests {
     /// second call is then running. Releasing the dedupe lock between the check
     /// and the record (as it once was) lets the second pass the check before
     /// the first records, and both build. The first build is held in flight at
-    /// its disk guard, whose floor reads `state.footprint` first, by a write
-    /// guard on it: holding pool permits is not enough, since the disk guard
-    /// runs before the permit and on a box short of disk would end the build at
-    /// once. The pool is closed before release so neither call runs cargo.
+    /// the primary build lock, which an optimized primary's build takes first:
+    /// past it, this fixture's tree has no such profile, and the build would end
+    /// at once. The pool is closed before release so neither call runs cargo.
     #[tokio::test]
     async fn fix_and_rebuild_concurrent_calls_start_one_build() {
         let _building = BUILDING_TESTS.lock().await;
         let tmp = TempDir::new().expect("tempdir");
         let state = test_state(tmp.path());
-        let footprint = state.footprint.write().await;
+        let building = state
+            .build_pool
+            .primary_build_lock
+            .clone()
+            .lock_owned()
+            .await;
 
         let parked = state.dev_actions.read().await;
         let call = |state: SharedState| {
@@ -2027,7 +2031,7 @@ mod tests {
             .expect("the second call returned")
             .expect("the second call did not panic");
         state.build_pool.permits.close();
-        drop(footprint);
+        drop(building);
 
         assert_eq!((status_a, status_b), (202, 202), "{a} {b}");
         let deduplicated = [&a, &b]

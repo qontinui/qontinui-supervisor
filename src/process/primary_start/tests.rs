@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Tests for the optimized primary's start decisions (plan
 //! `2026-10-19-primary-runner-is-a-debug-build-and-nothing-shows-it`, Phase 5,
 //! review round 1). The build step and the profile support are injected, so
@@ -23,6 +25,10 @@ fn state_under(root: &std::path::Path) -> SharedState {
     use clap::Parser;
     let src_tauri = root.join("qontinui-runner").join("src-tauri");
     std::fs::create_dir_all(&src_tauri).expect("mkdir");
+    // The sibling a workspace root is known by: with it a primary build gets as
+    // far as its locks, and then fails at once, because nothing here is a git
+    // repository.
+    std::fs::create_dir_all(root.join("qontinui-schemas")).expect("mkdir");
     let project_dir = src_tauri.to_string_lossy().into_owned();
     let config = crate::config::SupervisorConfig::from_args(crate::config::CliArgs::parse_from([
         "test",
@@ -601,11 +607,8 @@ async fn primary_start_needs_build_only_when_nothing_is_startable() {
 /// readiness gate skips and a restart reaches its latch without probing
 /// anything real.
 async fn register_dead_primary(state: &SharedState) -> Arc<crate::state::ManagedRunner> {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
     let mut config = crate::config::RunnerConfig::default_primary();
-    config.port = port;
+    config.port = crate::test_ports::unheld_port();
     config.protected = false;
     let id = config.id.clone();
     let managed = Arc::new(crate::state::ManagedRunner::new(config, false));
@@ -935,7 +938,7 @@ fn a_profile_check_after_a_failed_fetch_says_its_ref_may_be_stale() {
 
 /// Finding 4: a detached build that fails with nobody awaiting it still logs
 /// its error. The awaiter is dropped while the build waits for the lock; the
-/// build then fails at once (this fixture has no schemas sibling).
+/// build then fails at once (this fixture's runner tree is no git repository).
 #[tokio::test]
 async fn a_detached_build_logs_its_failure_when_the_awaiter_is_gone() {
     let tmp = tempfile::TempDir::new().unwrap();
