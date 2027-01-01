@@ -205,9 +205,9 @@ for mode in find loop; do
     scan=loop; proc="$T/proc-$mode"; mkdir -p "$proc"
     for p in "${holders[@]: -2}"; do ln -s "/proc/$p" "$proc/$p"; done
   fi
-  left_before=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'ci-cache-slot-proc.*' 2>/dev/null | wc -l)
+  left_before=$(find "$T/runner-temp" -maxdepth 1 -name 'ci-cache-slot-proc.*' 2>/dev/null | wc -l)
   o=$(CI_CACHE_SLOT_SCAN=$scan CI_CACHE_SLOT_PROC_ROOT=$proc run_select "$R"); rc=$?
-  left_after=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'ci-cache-slot-proc.*' 2>/dev/null | wc -l)
+  left_after=$(find "$T/runner-temp" -maxdepth 1 -name 'ci-cache-slot-proc.*' 2>/dev/null | wc -l)
   check "(v/$mode) select exits 0 (rc=$rc)" '[ "$rc" = 0 ]'
   check "(v/$mode) an old legacy dir that is some process's cwd is kept" '[ -f "$R/nawa-org-4/target/a" ]'
   check "(v/$mode) an old legacy dir holding a process's open fd is kept" '[ -f "$R/nawa-org-5/target/a" ]'
