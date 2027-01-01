@@ -121,11 +121,17 @@ pub async fn find_pids_on_port(port: u16) -> anyhow::Result<Vec<u32>> {
 /// the image path on every supported platform; the Windows module keeps its
 /// own copy because `build_monitor` calls it from `#[cfg(windows)]` code.
 pub async fn pid_exe_path(pid: u32) -> Option<std::path::PathBuf> {
-    use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, UpdateKind};
-    let system = System::new_with_specifics(
-        RefreshKind::new().with_processes(ProcessRefreshKind::new().with_exe(UpdateKind::Always)),
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    // This PID alone: `GET /runners` asks once per runner this supervisor did
+    // not start, and a scan of every process each time would add up.
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
     );
-    let process = system.process(Pid::from_u32(pid))?;
+    let process = system.process(pid)?;
     process.exe().map(|p| p.to_path_buf())
 }
 

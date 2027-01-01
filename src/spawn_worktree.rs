@@ -222,6 +222,19 @@ async fn fetch_best_effort(args: &[&str], cwd: &Path) {
     }
 }
 
+/// One of [`prepare_worktree_at`]'s fetches. `pinned` (the primary build, which
+/// holds the primary build lock as well as the container) gets the deadline of
+/// [`fetch_best_effort`]. A spawn-test waits its fetch out, so a slow remote
+/// never makes it build an older ref.
+async fn fetch_for(pinned: bool, args: &[&str], cwd: &Path) -> Result<(), SupervisorError> {
+    if pinned {
+        fetch_best_effort(args, cwd).await;
+        Ok(())
+    } else {
+        git(args, cwd, true).await.map(|_| ())
+    }
+}
+
 /// Whether `s` is a full hex object name (SHA-1 or SHA-256), as opposed to a
 /// branch, tag or abbreviated sha.
 pub(crate) fn is_full_sha(s: &str) -> bool {
@@ -841,8 +854,9 @@ pub async fn prepare_worktree_at(
     // pinned sha, read after its own fetch): there is nothing to fetch for it,
     // and this runs under the caller's locks.
     let checkout_is_local = checkout_is_local_commit(&repo_root, checkout).await;
+    let pinned = checkout != git_ref;
     if !checkout_is_local {
-        git(&["fetch", "--quiet", "origin"], &repo_root, true).await?;
+        fetch_for(pinned, &["fetch", "--quiet", "origin"], &repo_root).await?;
     }
 
     // Migrate an old flat-layout container (src-tauri directly inside) to the
@@ -881,7 +895,7 @@ pub async fn prepare_worktree_at(
     } else {
         // Reuse: refresh + hard-pin the runner worktree to the ref.
         if !checkout_is_local {
-            git(&["fetch", "--quiet", "origin"], &runner_wt, true).await?;
+            fetch_for(pinned, &["fetch", "--quiet", "origin"], &runner_wt).await?;
         }
         git(
             &["checkout", "--detach", "--force", checkout],
@@ -908,20 +922,13 @@ pub async fn prepare_worktree_at(
         // object store): origin/main for the fallback, and the declared sha
         // itself, which need not be on main and may postdate the last fetch.
         // Offline is tolerated; the checkout below fails loudly if the commit
-        // is still absent. A pinned checkout (the primary build) holds the
-        // primary build lock too, so its fetches carry a deadline; a spawn-test
-        // waits its fetch out, so it never builds an older ref for being slow.
-        let pinned = checkout != git_ref;
+        // is still absent.
         let mut fetches = vec![vec!["fetch", "--quiet", "origin", "main"]];
         if let Some(sha) = &declared {
             fetches.push(vec!["fetch", "--quiet", "origin", sha]);
         }
         for args in &fetches {
-            if pinned {
-                fetch_best_effort(args, &schemas_repo_root).await;
-            } else {
-                git(args, &schemas_repo_root, true).await?;
-            }
+            fetch_for(pinned, args, &schemas_repo_root).await?;
         }
         if !schemas_wt.exists() {
             let schemas_wt_str = schemas_wt.to_string_lossy().to_string();

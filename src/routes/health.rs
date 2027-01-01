@@ -1492,6 +1492,7 @@ mod tests {
         use crate::config::{BuildPoolConfig, RunnerConfig, SupervisorConfig};
         let config = SupervisorConfig {
             project_dir: root.join("src-tauri"),
+            primary_build_profile: Default::default(),
             watchdog_enabled_at_start: false,
             auto_start: false,
             auto_debug: false,

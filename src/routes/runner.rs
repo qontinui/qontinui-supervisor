@@ -1759,6 +1759,7 @@ mod tests {
         primary.port = runner_port;
         SupervisorConfig {
             project_dir: root.join("src-tauri"),
+            primary_build_profile: Default::default(),
             watchdog_enabled_at_start: false,
             auto_start: false,
             auto_debug: false,
@@ -2472,10 +2473,29 @@ mod tests {
             let tmp = TempDir::new().expect("tempdir");
             let mut config = test_config(tmp.path(), crate::test_ports::unheld_port());
             config.ambient_coord = crate::config::AmbientCoord::At(coord.base.clone());
+            // A built primary, so a no-rebuild restart is filed as a `restart`
+            // and not as the cold `build` an empty tree needs.
+            let profile = crate::build_profile::primary_profile(&config);
+            let built = config.primary_exe_path(profile);
+            std::fs::create_dir_all(built.parent().expect("a build dir")).expect("mkdir");
+            std::fs::write(&built, b"stub").expect("write the primary exe");
             if lkg_on_disk {
-                let lkg = config.lkg_exe_path();
-                std::fs::create_dir_all(lkg.parent().expect("an lkg dir")).expect("mkdir");
+                let lkg = config.lkg_exe_path(profile);
+                let dir = lkg.parent().expect("an lkg dir");
+                std::fs::create_dir_all(dir).expect("mkdir");
                 std::fs::write(&lkg, b"stub").expect("write the lkg exe");
+                std::fs::write(
+                    dir.join("lkg.json"),
+                    format!(
+                        r#"{{"built_at":"2026-10-24T01:00:00Z","source_slot":0,"exe_size":4,"sha":"abc","source":"origin_main","profile":"{}"}}"#,
+                        profile.cargo_name()
+                    ),
+                )
+                .expect("write the lkg record");
+                assert!(
+                    crate::state::lkg_on_disk(&config, profile).is_some(),
+                    "the fixture's LKG must be one a restart can pin"
+                );
             }
             let state = Arc::new(SupervisorState::new(config));
             let primary = state.get_primary().await.expect("primary");

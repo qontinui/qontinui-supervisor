@@ -6108,6 +6108,7 @@ async fn serving_watchdog_restart(
         crate::dev_action::ActionKind::Restart,
         format!("serving_watchdog;runner={runner_id};attempt={attempt}"),
         Some(SERVING_WATCHDOG_INITIATOR.to_string()),
+        state.config.runner_profile(&managed.config),
     )
     .await;
     // A refusal drops `prepared`: no ledger row, no watcher.

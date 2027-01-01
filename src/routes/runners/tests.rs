@@ -2363,6 +2363,7 @@ async fn insert_runner_with_binding(
 fn make_state_at(root: &std::path::Path) -> crate::state::SharedState {
     use crate::config::{BuildPoolConfig, RunnerConfig, SupervisorConfig};
     let config = SupervisorConfig {
+        primary_build_profile: Default::default(),
         project_dir: root.join("src-tauri"),
         watchdog_enabled_at_start: false,
         auto_start: false,
@@ -2611,6 +2612,7 @@ fn make_state() -> crate::state::SharedState {
     use crate::config::{BuildPoolConfig, RunnerConfig, SupervisorConfig};
     use std::path::PathBuf;
     let config = SupervisorConfig {
+        primary_build_profile: Default::default(),
         project_dir: PathBuf::from("/tmp/test/src-tauri"),
         watchdog_enabled_at_start: false,
         auto_start: false,

@@ -3122,6 +3122,7 @@ mod tests {
             frontend_ready: None,
             frontend_state: None,
             frontend_not_ready_since: None,
+            build_profile: None,
         }
     }
 
