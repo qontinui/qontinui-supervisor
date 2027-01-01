@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests for `.github/scripts/schemas-pin.sh` — no network.
+# Tests for `.github/scripts/schemas-pin.sh`, and for the changed-files check in
+# `.github/workflows/schemas-pin-bump.yml` — no network.
 #
 # The pin exists so a qontinui-schemas release cannot red supervisor main (plan
 # 2026-08-31-schemas-releases-strand-consumer-cargo-locks §7). Its one failure
@@ -150,6 +151,55 @@ printf 'not json' > "$compare_file"
 vl && fail "verify-landed must refuse an unparseable response" || pass "verify-landed refuses an unparseable response"
 rm -f "$compare_file"
 vl && fail "verify-landed must fail when the API cannot be read" || pass "verify-landed fails (UNKNOWN) when the API cannot be read"
+
+# --- schemas-pin-bump.yml's changed-files check, under a language collation ---
+# These are the workflow's own lines, so the test cannot drift from them. The
+# stub `sort` orders like en_US.UTF-8 (punctuation and case ignored) unless
+# LC_ALL=C is set on the command itself, so no installed locale is needed and
+# this never skips.
+WF="$HERE/../workflows/schemas-pin-bump.yml"
+awk '/changed="\$\(git status --porcelain/{p=1} p{print} p&&/^ *esac$/{exit}' "$WF" > "$TMP/changed-check.sh"
+mkdir -p "$TMP/stub" "$TMP/bump/.github"
+real_sort="$(command -v sort)"
+cat > "$TMP/stub/sort" <<STUB
+#!/usr/bin/env bash
+if [ "\${LC_ALL:-}" = C ]; then exec "$real_sort" "\$@"; fi
+LC_ALL=C exec "$real_sort" -df "\$@"
+STUB
+chmod +x "$TMP/stub/sort"
+git init -q "$TMP/bump"
+git -C "$TMP/bump" config user.email t@t; git -C "$TMP/bump" config user.name t
+echo a > "$TMP/bump/Cargo.lock"; echo a > "$TMP/bump/.github/sibling-pins.conf"
+# -f: a global gitignore that lists Cargo.lock would hide it from the check.
+git -C "$TMP/bump" add -f Cargo.lock .github/sibling-pins.conf; git -C "$TMP/bump" commit -qm base
+echo b > "$TMP/bump/Cargo.lock"; echo b > "$TMP/bump/.github/sibling-pins.conf"
+run_check() { (cd "$TMP/bump" && env -u LC_ALL PATH="$TMP/stub:$PATH" bash "$TMP/changed-check.sh") >/dev/null 2>&1; }
+if [ "$(printf 'Cargo.lock\n.github/sibling-pins.conf\n' | env -u LC_ALL "$TMP/stub/sort" | head -1)" != Cargo.lock ]; then
+  fail "the stub sort does not reproduce the language order, so the changed-files cases prove nothing"
+elif ! tail -n 1 "$TMP/changed-check.sh" | grep -q '^ *esac$' \
+  || [ "$(wc -l < "$TMP/changed-check.sh")" -gt 10 ]; then
+  # The check is five lines. A longer extract ran past it, and would carry the
+  # step's later commit and push lines, so it is never run.
+  fail "could not find the changed-files check in schemas-pin-bump.yml"
+else
+  if run_check; then
+    pass "the bump's changed-files check accepts pin + Cargo.lock under a language collation"
+  else
+    fail "the bump's changed-files check rejects its own two files under a language collation"
+  fi
+  echo x > "$TMP/bump/other"
+  if run_check; then
+    fail "the bump's changed-files check must refuse a third file"
+  else
+    pass "the bump's changed-files check refuses a third file"
+  fi
+  rm "$TMP/bump/other"; git -C "$TMP/bump" checkout -q -- Cargo.lock
+  if run_check; then
+    pass "the bump's changed-files check accepts the pin alone"
+  else
+    fail "the bump's changed-files check rejects the pin alone"
+  fi
+fi
 
 if [ "$fails" -ne 0 ]; then
   printf '\n%d test(s) failed\n' "$fails"

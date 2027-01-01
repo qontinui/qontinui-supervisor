@@ -236,7 +236,10 @@ jobs:
           cargo metadata --format-version 1 > /dev/null
           # The exact check ci.yml's rust-check job runs on the resulting PR.
           cargo metadata --locked --format-version 1 > /dev/null
-          changed="$(git status --porcelain | awk '{print $2}' | sort | tr '\n' ' ')"
+          # LC_ALL=C: under a language collation such as en_US.UTF-8, `Cargo.lock`
+          # sorts BEFORE `.github/...`, which would fail every lock-changing bump
+          # below. (C.UTF-8 sorts by bytes and does not show it.)
+          changed="$(git status --porcelain | awk '{print $2}' | LC_ALL=C sort | tr '\n' ' ')"
           case "$changed" in
             ".github/sibling-pins.conf " | ".github/sibling-pins.conf Cargo.lock ") ;;
             *) echo "::error::Unexpected working-tree changes: '$changed'"; git status --porcelain; exit 1 ;;
