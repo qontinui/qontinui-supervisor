@@ -238,6 +238,46 @@ fn artifact_probe_moves_when_the_target_dir_changes() {
     );
 }
 
+/// Cargo 1.101 writes each unit under `build/<pkg>/<hash>/out/` and has no
+/// `deps/`, so the probe must see a write there, and one inside an existing
+/// incremental session.
+#[test]
+fn artifact_probe_sees_writes_nested_below_build_and_incremental() {
+    for nested in [
+        ["build", "qontinui-runner", "0123456789abcdef", "out"].as_slice(),
+        ["incremental", "qontinui_runner-abc", "s-working"].as_slice(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("slot-0");
+        let leaf = nested
+            .iter()
+            .fold(target.join("debug"), |p, part| p.join(part));
+        std::fs::create_dir_all(&leaf).unwrap();
+        let watched: Vec<_> = super::ARTIFACT_PROGRESS_DIRS
+            .iter()
+            .map(|d| target.join("debug").join(d))
+            .collect();
+        let before = super::newest_mtime_secs(&watched);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(leaf.join("x.rcgu.o"), b"obj").unwrap();
+        let after = super::newest_mtime_secs(&watched);
+        assert_ne!(before, after, "no progress seen for a write in {leaf:?}");
+    }
+}
+
+#[test]
+fn per_unit_fingerprints_are_found_only_in_the_per_unit_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let debug = dir.path().join("debug");
+    std::fs::create_dir_all(debug.join(".fingerprint").join("pkg-0123")).unwrap();
+    std::fs::create_dir_all(debug.join("build").join("pkg-0123").join("out")).unwrap();
+    assert!(!super::has_per_unit_fingerprints(&debug));
+
+    let unit = debug.join("build").join("pkg").join("0123456789abcdef");
+    std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+    assert!(super::has_per_unit_fingerprints(&debug));
+}
+
 /// The phase marker must round-trip through `as_u8`/`from_u8` and produce a
 /// phase-accurate queue-timeout message for each phase. This guards the
 /// attribution against regression with no live build (plan

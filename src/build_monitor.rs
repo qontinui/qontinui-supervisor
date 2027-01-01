@@ -64,11 +64,51 @@ fn artifact_progress_probe(
     Arc::new(move || newest_mtime_secs(&paths))
 }
 
-/// Newest mtime across `paths`, in whole seconds since the epoch. `0` when
-/// nothing could be stat'd.
+/// The directories below a watched `build/` or `incremental/` dir where files
+/// actually land, which the parent's mtime does not move for.
+///
+/// Cargo's per-unit layout (measured on 1.101) has no `deps/` or
+/// `.fingerprint/`: each unit writes into
+/// `build/<pkg>/<hash>/out/`, so without these a healthy silent `rustc` reads
+/// as no progress. `incremental/<crate>/<session>/` is where rustc fills its
+/// session under either layout.
+fn nested_output_dirs(dir: &std::path::Path) -> Vec<PathBuf> {
+    let grandchildren = child_dirs(dir).into_iter().flat_map(|c| child_dirs(&c));
+    match dir.file_name().and_then(|n| n.to_str()) {
+        Some("build") => grandchildren.map(|unit| unit.join("out")).collect(),
+        Some("incremental") => grandchildren.collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The directories directly inside `dir`; empty when it cannot be read.
+fn child_dirs(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Whether any unit carries the per-unit layout's
+/// `build/<pkg>/<hash>/fingerprint/` dir.
+fn has_per_unit_fingerprints(profile_dir: &std::path::Path) -> bool {
+    child_dirs(&profile_dir.join("build"))
+        .iter()
+        .flat_map(|pkg| child_dirs(pkg))
+        .any(|unit| unit.join("fingerprint").is_dir())
+}
+
+/// Newest mtime across `paths` and their [`nested_output_dirs`], in whole
+/// seconds since the epoch. `0` when nothing could be stat'd.
 fn newest_mtime_secs(paths: &[PathBuf]) -> u64 {
     paths
         .iter()
+        .flat_map(|p| std::iter::once(p.clone()).chain(nested_output_dirs(p)))
+        // Stat the path itself: on NTFS the mtime in a parent's listing lags.
         .filter_map(|p| std::fs::metadata(p).ok())
         .filter_map(|m| m.modified().ok())
         .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -4965,7 +5005,10 @@ pub async fn cleanup_stale_slot_locks(state: &crate::state::SharedState) {
     let slots: Vec<Arc<BuildSlot>> = state.build_pool.slots.clone();
     for slot in &slots {
         sweep_slot_for_stale_locks(slot, supervisor_started_at).await;
-        check_slot_fingerprint(slot).await;
+        // Cargo's per-unit layout has no `.fingerprint/` to miss.
+        if !has_per_unit_fingerprints(&slot.target_dir.join("debug")) {
+            check_slot_fingerprint(slot).await;
+        }
     }
 }
 

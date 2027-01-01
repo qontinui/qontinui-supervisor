@@ -170,7 +170,7 @@ pub type ProgressProbe = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Poll cadence of the no-progress watchdog, derived from the budget so a
 /// 2-second budget in a test is still responsive while a 20-minute budget in
-/// production costs a handful of `stat`s per half-minute.
+/// production samples only once per half-minute.
 fn progress_poll_interval(budget: Duration) -> Duration {
     (budget / 8).clamp(Duration::from_millis(250), Duration::from_secs(30))
 }
