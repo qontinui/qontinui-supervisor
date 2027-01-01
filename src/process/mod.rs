@@ -30,6 +30,7 @@ pub mod netstat_parse;
 pub mod orphan_scan;
 pub mod panic_log;
 pub mod port;
+pub mod primary_start;
 pub mod proc_kill;
 pub mod restate_port;
 /// The temp-runner sweep `shutdown_signal` runs at signal time off Windows,

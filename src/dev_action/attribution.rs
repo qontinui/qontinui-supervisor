@@ -1171,6 +1171,7 @@ mod tests {
     fn watcher_test_config(root: &std::path::Path) -> crate::config::SupervisorConfig {
         use crate::config::{BuildPoolConfig, RunnerConfig, SupervisorConfig};
         SupervisorConfig {
+            primary_build_profile: Default::default(),
             project_dir: root.join("src-tauri"),
             watchdog_enabled_at_start: false,
             auto_start: false,

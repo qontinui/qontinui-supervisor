@@ -199,6 +199,58 @@ async fn git(args: &[&str], cwd: &Path, quiet_offline_ok: bool) -> Result<String
     }
 }
 
+/// A best-effort `git fetch`, bounded by
+/// [`crate::git_provenance::fetch_timeout`]. Never fails the caller: a fetch
+/// that errors or overruns leaves the refs already present (logged at WARN),
+/// and the ref is validated by the checkout / rev-parse that follows. The
+/// overrun child is not killed (`git` sets no `kill_on_drop`): it is left to
+/// finish on its own rather than interrupted mid-write.
+async fn fetch_best_effort(args: &[&str], cwd: &Path) {
+    let budget = crate::git_provenance::fetch_timeout();
+    match tokio::time::timeout(budget, git(args, cwd, false)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!("spawn-worktree: {e}; continuing with the refs already present")
+        }
+        Err(_) => tracing::warn!(
+            "spawn-worktree: `git {}` in {:?} exceeded {}s and was abandoned; continuing \
+             with the refs already present",
+            args.join(" "),
+            cwd,
+            budget.as_secs()
+        ),
+    }
+}
+
+/// Whether `s` is a full hex object name (SHA-1 or SHA-256), as opposed to a
+/// branch, tag or abbreviated sha.
+pub(crate) fn is_full_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `checkout` needs no fetch: a full sha that ALREADY names a commit
+/// in `repo_root`'s object database (worktrees share it). Anything else — a
+/// branch, a tag, or a full sha pushed since the last fetch (a spawn-test
+/// `git_ref` may name one) — is fetched first.
+/// Bounded (10 s), and with lazy fetching off on git >= 2.45
+/// (`GIT_NO_LAZY_FETCH`; an older git ignores it, leaving the bound), so the
+/// probe of a partial clone does not turn into the fetch it exists to skip.
+async fn checkout_is_local_commit(repo_root: &Path, checkout: &str) -> bool {
+    if !is_full_sha(checkout) {
+        return false;
+    }
+    let probe = Command::new("git")
+        .args(["cat-file", "-e", &format!("{checkout}^{{commit}}")])
+        .current_dir(repo_root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .kill_on_drop(true)
+        .output();
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), probe).await,
+        Ok(Ok(out)) if out.status.success()
+    )
+}
+
 /// Prefix prepended to a build-failure error when [`classify_drift`] detects
 /// the cargo error references a file OUTSIDE the spawn container — i.e. the
 /// failure is shared path-dep drift, not the requested ref's fault.
@@ -746,6 +798,24 @@ pub async fn prepare_worktree(
     project_dir: &Path,
     git_ref: &str,
 ) -> Result<PreparedWorktree, SupervisorError> {
+    prepare_worktree_at(project_dir, git_ref, git_ref).await
+}
+
+/// [`prepare_worktree`] with the container named by `git_ref` but the runner
+/// worktree checked out at `checkout` — e.g. the `origin/main` container
+/// pinned to ONE already-resolved sha, so a caller that inspected that sha
+/// builds exactly what it inspected even if `origin/main` moves meanwhile.
+/// `requested_ref` is `git_ref`; `resolved_sha` is what was checked out.
+pub async fn prepare_worktree_at(
+    project_dir: &Path,
+    git_ref: &str,
+    checkout: &str,
+) -> Result<PreparedWorktree, SupervisorError> {
+    if checkout.trim().is_empty() {
+        return Err(SupervisorError::Validation(
+            "checkout must be a non-empty git ref".to_string(),
+        ));
+    }
     if git_ref.trim().is_empty() {
         return Err(SupervisorError::Validation(
             "git_ref must be a non-empty git ref".to_string(),
@@ -766,8 +836,14 @@ pub async fn prepare_worktree(
     let schemas_wt: PathBuf = container.join("qontinui-schemas");
 
     // Best-effort fetch on the runner repo so the ref is resolvable even if it
-    // was pushed after this supervisor started. Offline ⇒ tolerated.
-    git(&["fetch", "--quiet", "origin"], &repo_root, true).await?;
+    // was pushed after this supervisor started. Offline ⇒ tolerated. Skipped
+    // only for a full sha whose commit is already here (the primary build's
+    // pinned sha, read after its own fetch): there is nothing to fetch for it,
+    // and this runs under the caller's locks.
+    let checkout_is_local = checkout_is_local_commit(&repo_root, checkout).await;
+    if !checkout_is_local {
+        git(&["fetch", "--quiet", "origin"], &repo_root, true).await?;
+    }
 
     // Migrate an old flat-layout container (src-tauri directly inside) to the
     // nested layout: tear it down (pruning the leaked runner worktree
@@ -797,21 +873,23 @@ pub async fn prepare_worktree(
         // <ref>` creates the intermediate `<container>/` dir as needed.
         let runner_wt_str = runner_wt.to_string_lossy().to_string();
         git(
-            &["worktree", "add", "--detach", &runner_wt_str, git_ref],
+            &["worktree", "add", "--detach", &runner_wt_str, checkout],
             &repo_root,
             false,
         )
         .await?;
     } else {
         // Reuse: refresh + hard-pin the runner worktree to the ref.
-        git(&["fetch", "--quiet", "origin"], &runner_wt, true).await?;
+        if !checkout_is_local {
+            git(&["fetch", "--quiet", "origin"], &runner_wt, true).await?;
+        }
         git(
-            &["checkout", "--detach", "--force", git_ref],
+            &["checkout", "--detach", "--force", checkout],
             &runner_wt,
             false,
         )
         .await?;
-        git(&["reset", "--hard", git_ref], &runner_wt, false).await?;
+        git(&["reset", "--hard", checkout], &runner_wt, false).await?;
     }
 
     // Prepare (or re-pin) the schemas worktree. Done for BOTH fresh and reuse
@@ -830,20 +908,20 @@ pub async fn prepare_worktree(
         // object store): origin/main for the fallback, and the declared sha
         // itself, which need not be on main and may postdate the last fetch.
         // Offline is tolerated; the checkout below fails loudly if the commit
-        // is still absent.
-        git(
-            &["fetch", "--quiet", "origin", "main"],
-            &schemas_repo_root,
-            true,
-        )
-        .await?;
+        // is still absent. A pinned checkout (the primary build) holds the
+        // primary build lock too, so its fetches carry a deadline; a spawn-test
+        // waits its fetch out, so it never builds an older ref for being slow.
+        let pinned = checkout != git_ref;
+        let mut fetches = vec![vec!["fetch", "--quiet", "origin", "main"]];
         if let Some(sha) = &declared {
-            git(
-                &["fetch", "--quiet", "origin", sha],
-                &schemas_repo_root,
-                true,
-            )
-            .await?;
+            fetches.push(vec!["fetch", "--quiet", "origin", sha]);
+        }
+        for args in &fetches {
+            if pinned {
+                fetch_best_effort(args, &schemas_repo_root).await;
+            } else {
+                git(args, &schemas_repo_root, true).await?;
+            }
         }
         if !schemas_wt.exists() {
             let schemas_wt_str = schemas_wt.to_string_lossy().to_string();
@@ -2495,6 +2573,63 @@ mod tests {
             "the new holder's label, not a stale one"
         );
         drop(retaken);
+    }
+
+    #[test]
+    fn only_a_full_hex_object_name_skips_the_fetch() {
+        assert!(is_full_sha(&"a".repeat(40)));
+        assert!(is_full_sha(&"0123456789abcdef".repeat(4)));
+        assert!(!is_full_sha("origin/main"));
+        assert!(!is_full_sha("HEAD"));
+        assert!(!is_full_sha("abc1234"));
+        assert!(!is_full_sha(&"g".repeat(40)));
+    }
+
+    /// A spawn-test `git_ref` may be a full sha pushed after the last fetch.
+    /// It exists only on origin, so preparing it must still fetch.
+    #[tokio::test]
+    async fn a_full_sha_that_exists_only_on_origin_still_prepares() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (_root, src_tauri) = build_workspace_fixture(tmp.path());
+        let runner = src_tauri.parent().expect("runner root").to_path_buf();
+
+        // An upstream with one commit the runner repo has never fetched.
+        let upstream = tmp.path().join("upstream");
+        git_in(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                &runner.to_string_lossy(),
+                &upstream.to_string_lossy(),
+            ],
+        );
+        git_in(&upstream, &["config", "user.email", "test@example.com"]);
+        git_in(&upstream, &["config", "user.name", "test"]);
+        std::fs::write(upstream.join("pushed-later.txt"), "x").expect("write");
+        git_in(&upstream, &["add", "-A"]);
+        git_in(&upstream, &["commit", "-q", "-m", "pushed later"]);
+        let out = StdCommand::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&upstream)
+            .output()
+            .expect("rev-parse");
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(is_full_sha(&sha), "{sha}");
+        git_in(
+            &runner,
+            &["remote", "set-url", "origin", &upstream.to_string_lossy()],
+        );
+        assert!(
+            !checkout_is_local_commit(&runner, &sha).await,
+            "the fixture's sha must not be in the runner repo yet"
+        );
+
+        let prepared = prepare_worktree(&src_tauri, &sha)
+            .await
+            .expect("a full sha that exists only on origin must prepare");
+        assert_eq!(prepared.resolved_sha, sha);
+        assert!(prepared.worktree_path.join("pushed-later.txt").exists());
     }
 
     #[tokio::test]

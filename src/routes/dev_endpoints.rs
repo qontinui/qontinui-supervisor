@@ -176,6 +176,7 @@ mod tests {
             ambient_target_dir: crate::config::AmbientTargetDir::Ignore,
             ambient_coord: crate::config::AmbientCoord::Ignore,
             ambient_user_dirs: crate::config::AmbientUserDirs::Ignore,
+            primary_build_profile: Default::default(),
         }
     }
 
