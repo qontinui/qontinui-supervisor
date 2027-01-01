@@ -9075,6 +9075,11 @@ pub async fn stop_runner(state: &SharedState, force: bool) -> Result<(), Supervi
         .map(|_| ())
 }
 
+/// The `exe_pin` of a [`restart_runner`] that pins nothing: its start resolves
+/// its own exe. Named, so no call carries a bare `None` that could be taken for
+/// a missing initiating action (`no_production_start_goes_unminted`).
+pub const NO_EXE_PIN: Option<std::path::PathBuf> = None;
+
 /// Legacy restart wrapper — targets the primary runner.
 /// Only manual restarts are allowed; automated sources are rejected.
 ///
