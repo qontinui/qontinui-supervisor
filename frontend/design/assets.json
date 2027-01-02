@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "title": "Qontinui Supervisor",
+  "framework": "vite",
+  "identity": {
+    "logo": "undecided",
+    "stands_in": "The word Supervisor as text at the top of the sidebar."
+  },
+  "files": [],
+  "framework_placed": [],
+  "managed_elsewhere": [],
+  "libraries": [],
+  "excluded": []
+}

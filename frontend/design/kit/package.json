@@ -1,0 +1,8 @@
+{
+  "name": "qontinui-supervisor-design-kit-tool",
+  "private": true,
+  "description": "The design-kit CLI that checks the style values and the media list, in .github/workflows/ci.yml and by hand (CONTRIBUTING.md). Not an app dependency.",
+  "dependencies": {
+    "@qontinui/design-kit": "github:qontinui/qontinui-design-kit#v0.5.0"
+  }
+}
