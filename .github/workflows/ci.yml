@@ -25,8 +25,13 @@ on:
   # and it applies here for the same reason: this repo is PUBLIC, so Actions
   # minutes are unbilled, and a full pass is ~6 wall-clock minutes.
   pull_request:
-  # schemas-pin-bump.yml dispatches this workflow on its bump branch: a
-  # GITHUB_TOKEN push fires no pull_request run.
+  # Two dispatchers: coord's ci_runs_watcher re-runs this workflow on main's tip
+  # when that tip's gating run was cancelled or never ran (qontinui-coord
+  # crates/coord/src/ci_runs_watcher.rs, `GATING_WORKFLOW_FILE`), and a session
+  # rescuing a PR for which GitHub created no `pull_request` run at all
+  # dispatches it on that PR's branch by hand. (A bot-opened PR whose runs were
+  # created and refused is coord detector 8's to reopen; a dispatch never
+  # settled one, see schemas-pin-bump.yml.)
   workflow_dispatch:
 
 env:
