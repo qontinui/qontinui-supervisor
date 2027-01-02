@@ -278,6 +278,26 @@ fn per_unit_fingerprints_are_found_only_in_the_per_unit_layout() {
     assert!(super::has_per_unit_fingerprints(&debug));
 }
 
+#[test]
+fn fingerprints_are_missing_only_for_a_built_slot_with_neither_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let debug = dir.path().join("debug");
+    let exe = debug.join("runner.exe");
+    std::fs::create_dir_all(&debug).unwrap();
+    assert!(!super::fingerprints_are_missing(&debug, &exe), "no exe");
+
+    std::fs::write(&exe, b"x").unwrap();
+    assert!(super::fingerprints_are_missing(&debug, &exe));
+
+    let unit = debug.join("build").join("pkg").join("0123456789abcdef");
+    std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+    assert!(!super::fingerprints_are_missing(&debug, &exe), "per-unit");
+
+    std::fs::remove_dir_all(unit).unwrap();
+    std::fs::create_dir_all(debug.join(".fingerprint")).unwrap();
+    assert!(!super::fingerprints_are_missing(&debug, &exe), "flat");
+}
+
 /// The phase marker must round-trip through `as_u8`/`from_u8` and produce a
 /// phase-accurate queue-timeout message for each phase. This guards the
 /// attribution against regression with no live build (plan

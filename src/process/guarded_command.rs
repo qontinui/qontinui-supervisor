@@ -543,11 +543,23 @@ struct TimeoutWatchdog {
 impl TimeoutWatchdog {
     /// Current progress token: stderr bytes written so far, mixed with the
     /// optional external probe. Any change means the process did something.
-    fn sample(&self) -> u64 {
+    ///
+    /// The probe walks a build's target dir with blocking filesystem calls, so
+    /// it runs on the blocking pool. A probe that panics is logged and reads as
+    /// `0`.
+    async fn sample(&self) -> u64 {
         let stderr_len = std::fs::metadata(&self.stderr_path)
             .map(|m| m.len())
             .unwrap_or(0);
-        let probed = self.probe.as_ref().map(|p| p()).unwrap_or(0);
+        let probed = match self.probe.clone() {
+            Some(probe) => tokio::task::spawn_blocking(move || probe())
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("GCMD: progress probe failed: {e}");
+                    0
+                }),
+            None => 0,
+        };
         stderr_len ^ probed.rotate_left(32)
     }
 
@@ -558,19 +570,24 @@ impl TimeoutWatchdog {
             return TimeoutKind::Absolute;
         };
 
+        // Raced, not checked between samples: a probe that never returns
+        // must not disarm the backstop.
+        tokio::select! {
+            () = tokio::time::sleep(self.absolute) => TimeoutKind::Absolute,
+            kind = self.no_progress_for(budget) => kind,
+        }
+    }
+
+    /// Resolve once neither progress signal has moved for `budget`.
+    async fn no_progress_for(&self, budget: Duration) -> TimeoutKind {
         let poll = progress_poll_interval(budget);
-        let started = std::time::Instant::now();
-        let mut last_token = self.sample();
-        let mut last_progress = started;
+        let mut last_token = self.sample().await;
+        let mut last_progress = std::time::Instant::now();
 
         loop {
             tokio::time::sleep(poll).await;
 
-            if started.elapsed() >= self.absolute {
-                return TimeoutKind::Absolute;
-            }
-
-            let token = self.sample();
+            let token = self.sample().await;
             if token != last_token {
                 last_token = token;
                 last_progress = std::time::Instant::now();
@@ -1318,6 +1335,41 @@ mod tests {
         // `2026-09-06-supervisor-test-wall-clock-deadlines-fail-under-fleet-load`.
         // (The run is still bounded — by the guard's own 120s absolute
         // backstop above, which is production code under test.)
+    }
+
+    #[tokio::test]
+    async fn a_hung_progress_probe_does_not_disarm_the_backstop() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let watchdog = super::TimeoutWatchdog {
+            absolute: std::time::Duration::from_millis(100),
+            no_progress: Some(std::time::Duration::from_secs(3600)),
+            stderr_path: std::path::PathBuf::new(),
+            probe: Some(std::sync::Arc::new(move || {
+                let _ = held
+                    .lock()
+                    .map(|h| h.recv_timeout(std::time::Duration::from_secs(60)));
+                0
+            })),
+        };
+        let fired = tokio::time::timeout(std::time::Duration::from_secs(30), watchdog.fire()).await;
+        // The runtime waits for blocking tasks on shutdown.
+        drop(release);
+        assert!(matches!(fired, Ok(super::TimeoutKind::Absolute)));
+    }
+
+    #[tokio::test]
+    async fn progress_probe_runs_off_the_runtime_thread() {
+        let runtime_thread = std::thread::current().id();
+        let watchdog = super::TimeoutWatchdog {
+            absolute: std::time::Duration::from_secs(1),
+            no_progress: None,
+            stderr_path: std::path::PathBuf::new(),
+            probe: Some(std::sync::Arc::new(move || {
+                u64::from(std::thread::current().id() != runtime_thread)
+            })),
+        };
+        assert_eq!(watchdog.sample().await, 1u64.rotate_left(32));
     }
 
     /// A silent process whose EXTERNAL probe keeps changing (the cargo case: a

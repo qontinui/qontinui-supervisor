@@ -5007,10 +5007,7 @@ pub async fn cleanup_stale_slot_locks(state: &crate::state::SharedState) {
     let slots: Vec<Arc<BuildSlot>> = state.build_pool.slots.clone();
     for slot in &slots {
         sweep_slot_for_stale_locks(slot, supervisor_started_at).await;
-        // Cargo's per-unit layout has no `.fingerprint/` to miss.
-        if !has_per_unit_fingerprints(&slot.artifact_dir()) {
-            check_slot_fingerprint(slot).await;
-        }
+        check_slot_fingerprint(slot).await;
     }
 }
 
@@ -5089,19 +5086,25 @@ async fn sweep_slot_for_stale_locks(
     }
 }
 
+/// Whether a slot holding a built exe has lost its fingerprints. Cargo's
+/// per-unit layout keeps them under each unit and has no `.fingerprint/`.
+fn fingerprints_are_missing(profile_dir: &std::path::Path, exe: &std::path::Path) -> bool {
+    !profile_dir.join(".fingerprint").exists()
+        && exe.exists()
+        && !has_per_unit_fingerprints(profile_dir)
+}
+
 async fn check_slot_fingerprint(slot: &Arc<BuildSlot>) {
-    let fingerprint = slot.artifact_dir().join(".fingerprint");
-    let exists = tokio::fs::metadata(&fingerprint).await.is_ok();
-    if !exists {
-        let exe = slot.exe_path();
-        if tokio::fs::metadata(&exe).await.is_ok() {
-            warn!(
-                "Slot {}: target/debug/.fingerprint missing but exe is present at {:?}; \
-                 incremental state may be inconsistent. Consider a manual \
-                 `cargo clean` (CARGO_TARGET_DIR={:?}).",
-                slot.id, exe, slot.target_dir
-            );
-        }
+    let (profile_dir, exe) = (slot.artifact_dir(), slot.exe_path());
+    let (dir, built) = (profile_dir.clone(), exe.clone());
+    let missing = tokio::task::spawn_blocking(move || fingerprints_are_missing(&dir, &built)).await;
+    if missing.unwrap_or(false) {
+        warn!(
+            "Slot {}: {:?} has no .fingerprint but exe is present at {:?}; \
+             incremental state may be inconsistent. Consider a manual \
+             `cargo clean` (CARGO_TARGET_DIR={:?}).",
+            slot.id, profile_dir, exe, slot.target_dir
+        );
     }
 }
 
