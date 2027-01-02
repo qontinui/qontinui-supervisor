@@ -16,8 +16,8 @@
 //!   `RUNNER_API_PORT`, the number 9876 (`9876`, `9_876`, `9876u16`), and a
 //!   string literal that holds 9876 as a whole number: a URL or an address to
 //!   dial, or JSON that parses to a runner's config;
-//! * under `tests/`, `SupervisorState::new`, which gives a test there the live
-//!   port without naming it, and the supervisor binary's `CARGO_BIN_EXE_…` name,
+//! * under `tests/`, `SupervisorState` by name, whose `new` gives a test there
+//!   the live port without naming it, and the supervisor binary's `CARGO_BIN_EXE_…` name,
 //!   which boots a supervisor that polls it unless its settings say otherwise.
 //!   (`SupervisorConfig::from_args` would too; `config::tests` already fails an
 //!   integration test that calls it.)
@@ -88,13 +88,8 @@ fn mention(trees: &[TokenTree<'_>], i: usize, integration: bool) -> Option<&'sta
             if let Some(name) = NAMES.iter().find(|name| trees[i].is_ident(name)) {
                 return Some(name);
             }
-            if !integration {
-                return None;
-            }
-            let state_new = trees[i].is_ident("SupervisorState")
-                && trees.get(i + 1).is_some_and(|t| t.is_punct("::"))
-                && trees.get(i + 2).is_some_and(|t| t.is_ident("new"));
-            state_new.then_some("SupervisorState::new")
+            // The name, not `SupervisorState::new`, so an alias does not hide it.
+            (integration && trees[i].is_ident("SupervisorState")).then_some("SupervisorState")
         }
         TokenKind::Number => is_live_port_number(token.text).then_some("the number 9876"),
         TokenKind::Str => {

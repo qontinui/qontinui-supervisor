@@ -79,11 +79,13 @@ fn a_string_with_the_port_is_reported_in_all_code() {
 
 #[test]
 fn what_gives_an_integration_test_the_live_port_is_reported_there_only() {
-    reported(
+    for expression in [
         "SupervisorState::new(config)",
-        "SupervisorState::new",
-        &[Code::Integration],
-    );
+        "<SupervisorState>::new(config)",
+        "{ use state::SupervisorState as S; S::new(config) }",
+    ] {
+        reported(expression, "SupervisorState", &[Code::Integration]);
+    }
     reported(
         r#"Command::new(env!("CARGO_BIN_EXE_qontinui-supervisor"))"#,
         "the supervisor binary",
@@ -101,7 +103,7 @@ fn a_look_alike_is_not_reported() {
         r#""port 98765""#,
         r#""19876""#,
         "RunnerConfig::test_primary()",
-        "SupervisorState::claim(x)",
+        "SharedState::clone(x)",
         "state.runner_api_port",
         "test_ports::unheld_port()",
         "1 /* 9876, RUNNER_API_PORT */",

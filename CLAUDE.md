@@ -1891,7 +1891,9 @@ alone. A unit test takes `RunnerConfig::test_primary()`, on a port nothing holds
 seeds under `cfg(test)`. An integration test takes `test_primary()` and
 `new_state(..)` from `tests/common`, since the library it links has the real port
 in `SupervisorState::runner_api_port`. Production code that calls the primary
-uses that field, never the `RUNNER_API_PORT` constant, which no fixture can move.
+uses that field, never the `RUNNER_API_PORT` constant, which no fixture can move;
+the one exception is the device-credential mint (`DeviceSources::ambient`), which
+only `AmbientCoord::Read` builds.
 `test_ports::tests::nothing_names_the_live_runner_port_without_a_reason` fails on
 a new mention of the port anywhere under `src/` and `tests/`; a mention that is
 only data gets a row, with its reason and count, in
