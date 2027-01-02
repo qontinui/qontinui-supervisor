@@ -57,7 +57,7 @@ design/kit/node_modules/.bin/design-kit compile --root . --out src/design
 To add a picture, a video or a font:
 
 1. Put the file in `public/media/<category>/`. The category is `brand`, `icons`, `images`, `video` or `fonts`.
-2. Add an entry to `files` in `design/assets.json`. Leave out `sha256` and `bytes`; step 3 fills them. CI refuses a new file whose `origin`, `licence` or `ai_generated` is not known. An example:
+2. Add an entry to `files` in `design/assets.json`. Leave out `sha256` and `bytes`; step 3 fills them. CI refuses a new file whose `origin`, `licence` or `ai_generated` is not known. For a replaced file, correct its existing entry instead. A font needs `family` and takes no `alt`. An example for a picture:
 
    ```json
    {
