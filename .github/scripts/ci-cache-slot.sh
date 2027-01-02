@@ -3,11 +3,10 @@
 # job's persistent cargo state (its target, and for some repos its rustup).
 #
 # BYTE-IDENTICAL COPIES. This file exists, unchanged, at
-# .github/scripts/ci-cache-slot.sh in three repos:
+# .github/scripts/ci-cache-slot.sh in two repos:
 #   qontinui/qontinui-supervisor   (ci.yml jobs rust-check and compose-parity)
-#   qontinui/qontinui-runner       (ci.yml job test)
 #   qontinui/qontinui-schemas      (rust-ci.yml job rust-ci)
-# Edit all three together; nothing repo-specific lives in here. Each workflow
+# Edit both together; nothing repo-specific lives in here. Each workflow
 # passes its own root and bounds. Its test is beside it under each repo's own
 # test convention, and is byte-identical too.
 #
