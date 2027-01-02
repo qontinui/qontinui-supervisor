@@ -659,7 +659,8 @@ pub struct SupervisorState {
     /// Always [`crate::config::RUNNER_API_PORT`] in production; a field only so
     /// a test can point those callers at a stub runner on an ephemeral port. A
     /// unit-test state starts on a port that refuses connects
-    /// ([`default_runner_api_port`]), so no test asks a live primary on 9876.
+    /// ([`default_runner_api_port`]), and an integration test takes its state from
+    /// `tests/common`, so no test asks a live primary on 9876.
     pub runner_api_port: u16,
     /// Runtime-configurable auto-login credentials for temp test runners.
     /// Set via `POST /test-login` and read by `forward_test_auto_login_env`.
@@ -2791,7 +2792,7 @@ mod tests {
             cli_args: vec![],
             expo_dir: None,
             expo_port: EXPO_PORT,
-            runners: vec![RunnerConfig::default_primary()],
+            runners: vec![RunnerConfig::test_primary()],
             build_pool: crate::config::BuildPoolConfig::fixed(1),
             no_prewarm: false,
             no_webview: true,

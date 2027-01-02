@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 // Startup-window predicate (plan
 // 2026-09-19-supervisor-reaper-purges-an-in-flight-spawn-test).
 fn startup_test_runner(port: u16) -> ManagedRunner {
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = format!("test-{port}");
     config.name = config.id.clone();
     config.port = port;
@@ -2347,7 +2347,7 @@ fn temp_runner_sidecars_land_in_its_own_dir_not_target_debug() {
     let shared_shim = target_debug.join(crate::build_monitor::SHIM_EXE_FILENAME);
     std::fs::write(&shared_shim, b"primary-shim").expect("write primary shim");
 
-    let mut temp = crate::config::RunnerConfig::default_primary();
+    let mut temp = crate::config::RunnerConfig::test_primary();
     temp.id = "test-1".to_string();
     temp.port = 9877;
     temp.kind = qontinui_types::wire::runner_kind::RunnerKind::Temp {
@@ -4089,7 +4089,7 @@ fn spawn_a_child_that_exits_when_its_stdin_closes() -> (tokio::process::Child, u
 /// The primary, registered on a port nothing holds
 /// ([`crate::test_ports::unheld_port`]).
 async fn register_dead_primary(state: &SharedState) -> Arc<ManagedRunner> {
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.port = crate::test_ports::unheld_port();
     let id = config.id.clone();
     let managed = Arc::new(ManagedRunner::new(config, false));
@@ -5207,7 +5207,7 @@ async fn register_armed_primary(
     state: &SharedState,
     extra_env: std::collections::HashMap<String, String>,
 ) -> Arc<ManagedRunner> {
-    let mut runner = crate::config::RunnerConfig::default_primary();
+    let mut runner = crate::config::RunnerConfig::test_primary();
     runner.port = crate::test_ports::unheld_port();
     runner.protected = false;
     runner.extra_env = extra_env;
@@ -8830,7 +8830,7 @@ async fn live_early_log_paths_keeps_only_unexited_spawns_logs_end_to_end() {
 
     let (state, _root) = restart_test_state();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = format!("test-live-early-{suffix}");
     config.name = config.id.clone();
     let managed = Arc::new(ManagedRunner::new(config.clone(), false));

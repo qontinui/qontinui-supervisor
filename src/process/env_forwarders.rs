@@ -1605,7 +1605,7 @@ mod tests {
     /// spawns — and stays a no-op for `Primary`.
     #[test]
     fn display_refusal_for_command_covers_named_runners_too() {
-        let mut named = crate::config::RunnerConfig::default_primary();
+        let mut named = crate::config::RunnerConfig::test_primary();
         named.id = "named-x".to_string();
         named.name = "named-x".to_string();
         named.kind = qontinui_types::wire::runner_kind::RunnerKind::Named {
@@ -1622,7 +1622,7 @@ mod tests {
             assert_eq!(refusal, None);
         }
 
-        let mut primary = crate::config::RunnerConfig::default_primary();
+        let mut primary = crate::config::RunnerConfig::test_primary();
         let mut cmd = tokio::process::Command::new("true");
         cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
         assert_eq!(
@@ -1658,7 +1658,7 @@ mod tests {
     /// on the `Command` (as `extra_env` or the knob would) satisfies it.
     #[test]
     fn display_refusal_for_command_reads_the_final_command_env() {
-        let mut temp = crate::config::RunnerConfig::default_primary();
+        let mut temp = crate::config::RunnerConfig::test_primary();
         temp.id = "test-x".to_string();
         temp.name = "test-x".to_string();
         temp.kind = qontinui_types::wire::runner_kind::RunnerKind::Temp {
@@ -1875,7 +1875,7 @@ mod tests {
     /// and every key of an unflagged runner, is applied as before.
     #[test]
     fn fresh_identity_extra_env_machine_id_is_not_applied() {
-        let mut cfg = crate::config::RunnerConfig::default_primary();
+        let mut cfg = crate::config::RunnerConfig::test_primary();
         assert!(super::fresh_identity_extra_env_refusal(&cfg, "QONTINUI_MACHINE_ID").is_none());
         cfg.fresh_device_identity = true;
         let msg = super::fresh_identity_extra_env_refusal(&cfg, "QONTINUI_MACHINE_ID")

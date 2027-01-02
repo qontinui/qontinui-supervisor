@@ -79,7 +79,7 @@ async fn logged(state: &SharedState, needle: &str) -> bool {
 }
 
 fn primary_copy_dir(state: &SharedState, profile: RunnerBuildProfile) -> String {
-    let primary = crate::config::RunnerConfig::default_primary();
+    let primary = crate::config::RunnerConfig::test_primary();
     let p = state.config.runner_exe_copy_path_for(&primary, profile);
     p.strip_prefix(state.config.runner_npm_dir())
         .unwrap()
@@ -607,7 +607,7 @@ async fn primary_start_needs_build_only_when_nothing_is_startable() {
 /// readiness gate skips and a restart reaches its latch without probing
 /// anything real.
 async fn register_dead_primary(state: &SharedState) -> Arc<crate::state::ManagedRunner> {
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.port = crate::test_ports::unheld_port();
     config.protected = false;
     let id = config.id.clone();

@@ -21,15 +21,24 @@
 //! tempdir — the property the isolation exists for, observed rather than
 //! assumed. It binds an OS-allocated port, never 9875.
 //!
-//! What it does touch: like any supervisor it health-POLLS the primary on
-//! :9876 (`GET` only). No `--watchdog` and no `--auto-start` are passed, so it
-//! never starts, stops or restarts the primary, and on SIGTERM it stops temp
-//! runners only — it has none.
+//! Nor does it touch the live runner. The binary seeds its primary on :9876 and
+//! health-polls it, and a live runner there can be hosting other people's
+//! sessions, so the test first writes the instance's settings with a primary on a
+//! port nothing answers ([`seed_a_primary_off_the_live_port`]) and asserts that
+//! the child loaded them. No `--watchdog` and no `--auto-start` are passed, so the
+//! child never starts, stops or restarts that primary either, and on SIGTERM it
+//! stops temp runners only — it has none.
 //!
 //! Linux only: on macOS `dirs::data_local_dir()` ignores `XDG_DATA_HOME`, so
-//! the ledger assertion below would need a different root there.
+//! the ledger assertion below would need a different root there. On Windows the
+//! startup orphan scan kills runners the registry does not claim, so a registry
+//! seeded off :9876 must not be booted there.
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use qontinui_supervisor::config::{BuildPoolConfig, SupervisorConfig};
+use qontinui_supervisor::settings::{save_settings, settings_path, PersistentSettings};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -44,6 +53,47 @@ const LIVE_SUPERVISOR_PORT: u16 = 9875;
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind an OS-allocated port");
     listener.local_addr().expect("local addr").port()
+}
+
+/// Write the settings file the child for `project` reads at startup, with a
+/// primary on a port nothing answers in place of the one it seeds on :9876.
+fn seed_a_primary_off_the_live_port(project: &Path) {
+    let config = SupervisorConfig {
+        project_dir: project.to_path_buf(),
+        // Where the child's own `from_args` puts it: the grandparent's.
+        dev_logs_dir: project
+            .ancestors()
+            .nth(2)
+            .expect("the project has a grandparent")
+            .join(".dev-logs"),
+        watchdog_enabled_at_start: false,
+        auto_start: false,
+        auto_debug: false,
+        log_file: None,
+        log_dir: None,
+        port: 0,
+        cli_args: vec![],
+        expo_dir: None,
+        expo_port: 8081,
+        runners: vec![],
+        build_pool: BuildPoolConfig::fixed(1),
+        no_prewarm: true,
+        no_webview: true,
+        temp_runner_display: None,
+        ambient_target_dir: qontinui_supervisor::config::AmbientTargetDir::Ignore,
+        ambient_coord: qontinui_supervisor::config::AmbientCoord::Ignore,
+        ambient_user_dirs: qontinui_supervisor::config::AmbientUserDirs::Ignore,
+        primary_build_profile: Default::default(),
+    };
+    save_settings(
+        &settings_path(&config),
+        &PersistentSettings {
+            ai_provider: None,
+            ai_model: None,
+            auto_debug_enabled: None,
+            runners: vec![common::test_primary()],
+        },
+    );
 }
 
 /// `GET /health` over a raw socket; `Some(status)` when anything answered.
@@ -118,6 +168,7 @@ fn sigterm_is_a_graceful_shutdown_and_names_its_signal() {
         "the OS handed out the live supervisor's port"
     );
 
+    seed_a_primary_off_the_live_port(&project);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_qontinui-supervisor"));
     cmd.env_clear()
         .env("HOME", &home)
@@ -198,6 +249,14 @@ fn sigterm_is_a_graceful_shutdown_and_names_its_signal() {
         "the ledger must resolve under the test's XDG_DATA_HOME ({}), got `{ledger_path}` — a \
          booted test supervisor would otherwise share the live supervisor's ledger",
         data.display()
+    );
+
+    // And its registry is the seeded one, so its health polls never went to the
+    // live runner's port.
+    assert!(
+        boot_log.contains("Loaded 1 runner configs from settings"),
+        "the supervisor did not load the seeded settings, so it polled the default primary on \
+         :9876. Output:\n{boot_log}"
     );
 
     // Give the shutdown-signal task a beat to be polled (axum spawns it as

@@ -1881,6 +1881,22 @@ holds both by scanning every `.rs` file under `src/` and `tests/`:
   `from_args` (the scan fails on one that does); one that needs a config builds
   a `SupervisorConfig` literal that sets `ambient_target_dir: AmbientTargetDir::Ignore`.
 
+**No test reaches the live runner on port 9876 either.** A box that runs the
+suite can have a live runner there that hosts other people's sessions, and a
+fixture that registers a primary on its port is one flipped default (`running`,
+`pid`, `runner_port_open`) away from a `force` stop: a terminal `POST /drain` and
+a close request. So `RunnerConfig::default_primary()` (9876) is for production
+alone. A unit test takes `RunnerConfig::test_primary()`, on a port nothing holds
+(`test_ports::unheld_port`, one per test process), which is also what `from_args`
+seeds under `cfg(test)`. An integration test takes `test_primary()` and
+`new_state(..)` from `tests/common`, since the library it links has the real port
+in `SupervisorState::runner_api_port`. Production code that calls the primary
+uses that field, never the `RUNNER_API_PORT` constant, which no fixture can move.
+`test_ports::tests::nothing_names_the_live_runner_port_without_a_reason` fails on
+a new mention of the port anywhere under `src/` and `tests/`; a mention that is
+only data gets a row, with its reason and count, in
+`src/test_ports/live_port_scan/permitted.rs`.
+
 **A unit-test build touches no real `boot.id` either.** The boot id resolves
 through `SupervisorConfig.ambient_user_dirs` (`config::AmbientUserDirs`, above):
 `Read` in production, and `Ignore` when `from_args` runs under `cfg(test)`, where

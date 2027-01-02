@@ -828,6 +828,38 @@ impl RunnerConfig {
             fresh_device_identity: false,
         }
     }
+
+    /// The primary a unit test registers: [`Self::default_primary`] on a port
+    /// nothing holds and no kernel allocation hands out, so nothing a test does
+    /// with it can reach the live primary on 9876 of the box the suite runs on.
+    ///
+    /// Every call in one test process names the same port. `unheld_port` has a
+    /// fixed number of slots for the whole box, and one per call would use them
+    /// up when several suites run at once. So a test that listens on its
+    /// primary's port, or needs one no other test names, sets `port` itself from
+    /// [`crate::test_ports`]. An integration test under `tests/` takes its
+    /// primary from `tests/common` instead.
+    #[cfg(test)]
+    pub fn test_primary() -> Self {
+        static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        Self {
+            port: *PORT.get_or_init(crate::test_ports::unheld_port),
+            ..Self::default_primary()
+        }
+    }
+}
+
+/// The primary [`SupervisorConfig::from_args`] seeds.
+#[cfg(not(test))]
+fn seeded_primary() -> RunnerConfig {
+    RunnerConfig::default_primary()
+}
+
+/// In a unit test: [`RunnerConfig::test_primary`], so a fixture built through
+/// `from_args` names no live runner's port.
+#[cfg(test)]
+fn seeded_primary() -> RunnerConfig {
+    RunnerConfig::test_primary()
 }
 
 /// `--temp-runner-display` wins over `QONTINUI_SUPERVISOR_TEMP_DISPLAY`;
@@ -1367,7 +1399,9 @@ impl SupervisorConfig {
     /// `ambient_coord` and `ambient_user_dirs` are `Ignore` in a unit-test build
     /// and `Read` everywhere else, an integration test under `tests/` included,
     /// which is why no file there calls this (see [`AmbientTargetDir::Ignore`],
-    /// [`AmbientCoord::Ignore`] and [`AmbientUserDirs::Ignore`]).
+    /// [`AmbientCoord::Ignore`] and [`AmbientUserDirs::Ignore`]). The primary it
+    /// seeds follows the same split: [`RunnerConfig::test_primary`] in a unit-test
+    /// build, [`RunnerConfig::default_primary`] everywhere else.
     pub fn from_args(args: CliArgs) -> Self {
         let auto_start = args.auto_start || args.watchdog;
         let dev_logs_dir = args
@@ -1424,7 +1458,7 @@ impl SupervisorConfig {
             expo_dir: args.expo_dir,
             expo_port: EXPO_PORT,
             // Default: single primary runner; settings may override later
-            runners: vec![RunnerConfig::default_primary()],
+            runners: vec![seeded_primary()],
             // Placeholder; derived just below once the pool root is known.
             build_pool: BuildPoolConfig::fixed(1),
             no_prewarm,
@@ -2369,8 +2403,8 @@ mod tests {
     #[test]
     fn runner_profile_is_the_configured_one_for_the_primary_only() {
         let mut config = SupervisorConfig::from_args(make_test_args(false, false));
-        let primary = RunnerConfig::default_primary();
-        let mut temp = RunnerConfig::default_primary();
+        let primary = RunnerConfig::test_primary();
+        let mut temp = RunnerConfig::test_primary();
         temp.id = "test-abc".to_string();
         temp.kind = RunnerKind::Temp {
             id: "test-abc".to_string(),
@@ -2392,7 +2426,7 @@ mod tests {
     fn primary_copy_path_follows_the_profile_and_identity_covers_both() {
         let mut config = SupervisorConfig::from_args(make_test_args(false, false));
         let target = config.runner_npm_dir().join("target");
-        let primary = RunnerConfig::default_primary();
+        let primary = RunnerConfig::test_primary();
         let name = format!("qontinui-runner-primary{}", std::env::consts::EXE_SUFFIX);
         let rc_copy = target.join("release-checked").join(&name);
         let dev_copy = target.join("debug").join(&name);
@@ -2409,7 +2443,7 @@ mod tests {
             vec![dev_copy, rc_copy]
         );
         // A temp runner's identity is its one dev-built copy.
-        let mut temp = RunnerConfig::default_primary();
+        let mut temp = RunnerConfig::test_primary();
         temp.id = "test-abc".to_string();
         temp.port = 9877;
         temp.kind = RunnerKind::Temp {
@@ -2434,7 +2468,7 @@ mod tests {
         let config = SupervisorConfig::from_args(make_test_args(false, false));
         let debug = config.runner_npm_dir().join("target").join("debug");
 
-        let mut temp = RunnerConfig::default_primary();
+        let mut temp = RunnerConfig::test_primary();
         temp.id = "test-abc".to_string();
         temp.port = 9877;
         temp.kind = RunnerKind::Temp {
@@ -2447,7 +2481,7 @@ mod tests {
             temp_dir.join(RUNNER_BIN_NAME)
         );
 
-        let mut named = RunnerConfig::default_primary();
+        let mut named = RunnerConfig::test_primary();
         named.id = "named-9880-x".to_string();
         named.port = 9880;
         named.kind = RunnerKind::Named {
@@ -2463,7 +2497,7 @@ mod tests {
 
         // The default primary is release-checked, so its flat copy is under
         // `target/release-checked/` (see the profile tests below).
-        let primary = RunnerConfig::default_primary();
+        let primary = RunnerConfig::test_primary();
         assert_eq!(config.runner_exe_copy_dir(&primary), None);
         assert_eq!(
             config.runner_exe_copy_path(&primary),
