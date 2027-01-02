@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 ///
 /// Bound, never listened on, and kept, so a connect is refused and nothing else
 /// can listen there. It reads HELD to a bind probe, so it is not for a test that
-/// stops a runner or asks whether its port is free.
+/// stops a runner or asks whether its port is free. (The supervisor the SIGTERM
+/// test boots does probe it; it logs a runner that does not respond, no more.)
 pub fn refused_port() -> u16 {
     static PORT: OnceLock<u16> = OnceLock::new();
     *PORT.get_or_init(|| {

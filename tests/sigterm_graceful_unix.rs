@@ -162,13 +162,15 @@ fn sigterm_is_a_graceful_shutdown_and_names_its_signal() {
     let out = std::fs::File::create(&out_path).expect("create stdout capture");
     let err = out.try_clone().expect("clone stdout capture");
 
+    // Before `free_port`: the seeded primary's port stays bound, so the kernel
+    // cannot hand the child that one.
+    seed_a_primary_off_the_live_port(&project);
     let port = free_port();
     assert_ne!(
         port, LIVE_SUPERVISOR_PORT,
         "the OS handed out the live supervisor's port"
     );
 
-    seed_a_primary_off_the_live_port(&project);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_qontinui-supervisor"));
     cmd.env_clear()
         .env("HOME", &home)
@@ -254,7 +256,8 @@ fn sigterm_is_a_graceful_shutdown_and_names_its_signal() {
     // And its registry is the seeded one, so its health polls never went to the
     // live runner's port.
     assert!(
-        boot_log.contains("Loaded 1 runner configs from settings"),
+        boot_log.contains("Loaded 1 runner configs from settings")
+            && !boot_log.contains("No primary runner in saved settings"),
         "the supervisor did not load the seeded settings, so it polled the default primary on \
          :9876. Output:\n{boot_log}"
     );

@@ -47,7 +47,8 @@ pub(crate) const PERMITTED: &[Permitted] = &[
     row(
         "src/config.rs",
         Defines,
-        "the constants, and the production primary with its two test stand-ins",
+        "the constants, and the production primary with its two test stand-ins; a unit test's \
+         from_args seeds test_primary, and this scan fails a test that takes default_primary",
         &[
             ("DEFAULT_RUNNER_API_PORT", 2),
             ("RUNNER_API_PORT", 2),
@@ -59,7 +60,8 @@ pub(crate) const PERMITTED: &[Permitted] = &[
     row(
         "src/main.rs",
         Defines,
-        "the binary's entry point adds the default primary when saved settings hold none",
+        "the binary's entry point adds the default primary when saved settings hold runners but no \
+         primary; the one test that boots the binary asserts that it did not",
         &[("main", 1)],
     ),
     row(
@@ -72,13 +74,14 @@ pub(crate) const PERMITTED: &[Permitted] = &[
         "src/fleet.rs",
         Defines,
         "the device-credential mint base, built under AmbientCoord::Read only, which \
-         config.rs's ambient guards keep out of every test config",
+         config.rs's ambient guards keep out of every test config; the symbol watcher's \
+         HttpTransport::new names Read itself, and its tests use with_sources",
         &[("ambient", 1)],
     ),
     row(
         "src/process/env_forwarders.rs",
         Defines,
-        "refuses the primary's port to a runner that is not the primary",
+        "warns when an extra_env entry names the primary's port; it compares and prints it",
         &[("instance_dir_override_warning", 2)],
     ),
     row(
@@ -317,7 +320,7 @@ pub(crate) const PERMITTED: &[Permitted] = &[
     row(
         "src/settings.rs",
         Data,
-        "a saved settings file as older supervisors wrote it; it is loaded, never registered",
+        "the JSON of a saved settings file, migrated or loaded, never registered",
         &[
             (
                 "load_settings_after_migration_round_trips_to_runner_kind",
@@ -359,7 +362,7 @@ pub(crate) const PERMITTED: &[Permitted] = &[
         "tests/common/mod.rs",
         Defines,
         "the integration tests' stand-ins: both replace the live port with a refused one",
-        &[("new_state", 1), ("test_primary", 1)],
+        &[("new_state", 2), ("test_primary", 1), ("use", 1)],
     ),
     row(
         "tests/config_test.rs",
@@ -376,7 +379,7 @@ pub(crate) const PERMITTED: &[Permitted] = &[
     row(
         "tests/settings_test.rs",
         Data,
-        "a saved settings file as older supervisors wrote it; it is loaded, never registered",
+        "a saved settings file as older supervisors wrote it; loaded, never registered",
         &[("LEGACY_REGISTRY_JSON", 1)],
     ),
     row(
