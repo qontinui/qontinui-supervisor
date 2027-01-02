@@ -564,8 +564,8 @@ mod tests {
 
     /// What a unit test builds without choosing a port names no live runner: the
     /// primary, the config `from_args` seeds, and the state's own port.
-    #[test]
-    fn a_fresh_unit_test_config_and_state_are_off_the_live_port() {
+    #[tokio::test]
+    async fn a_fresh_unit_test_config_and_state_are_off_the_live_port() {
         let (config, _root) = crate::config::config_over_an_empty_runner_tree();
         let live = crate::config::DEFAULT_RUNNER_API_PORT;
         assert!(!config.runners.is_empty());
