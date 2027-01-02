@@ -1041,13 +1041,13 @@ mod tests {
                 "--project-dir",
                 project_dir.as_str(),
             ]));
-        let mut named = crate::config::RunnerConfig::default_primary();
+        let mut named = crate::config::RunnerConfig::test_primary();
         named.id = "named-9880-abc".to_string();
         named.port = 9880;
         named.kind = qontinui_types::wire::runner_kind::RunnerKind::Named {
             name: "feat".to_string(),
         };
-        let mut temp = crate::config::RunnerConfig::default_primary();
+        let mut temp = crate::config::RunnerConfig::test_primary();
         temp.id = "test-abc".to_string();
         temp.port = 9877;
         temp.kind = qontinui_types::wire::runner_kind::RunnerKind::Temp {
@@ -1273,7 +1273,7 @@ mod tests {
     fn exe_table_owns_the_primary_in_both_profile_dirs() {
         let root = tempfile::TempDir::new().expect("tempdir");
         let config = config_under(root.path());
-        let primary = crate::config::RunnerConfig::default_primary();
+        let primary = crate::config::RunnerConfig::test_primary();
         let table = exe_table_for(&config, [&primary].into_iter());
         let target = config.runner_npm_dir().join("target");
         let name = format!("qontinui-runner-primary{}", std::env::consts::EXE_SUFFIX);

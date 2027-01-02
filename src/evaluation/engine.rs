@@ -5,7 +5,6 @@ use tracing::{error, info, warn};
 
 use super::db::EvalDb;
 use super::{EvalResult, EvalRunSummary};
-use crate::config::RUNNER_API_PORT;
 use crate::log_capture::{LogLevel, LogSource};
 use crate::state::SharedState;
 
@@ -189,11 +188,15 @@ async fn find_generated_workflow_by_listing(
 }
 
 /// Generate a workflow via the runner API and return (task_run_id, generated_workflow_id, workflow_json).
+///
+/// `runner_port` is the state's `runner_api_port`, never the constant: a test
+/// state's is a port that refuses connects.
 async fn generate_workflow_for_eval(
     http_client: &reqwest::Client,
+    runner_port: u16,
     prompt: &str,
 ) -> anyhow::Result<(String, String, String)> {
-    let runner_url = crate::loopback::runner_loopback_base(RUNNER_API_PORT);
+    let runner_url = crate::loopback::runner_loopback_base(runner_port);
 
     // Start async generation — runner expects both "prompt" and "description" fields
     let resp = http_client
@@ -406,7 +409,9 @@ pub async fn run_eval(
         );
 
         // Generate workflow
-        let gen_result = generate_workflow_for_eval(&http_client, &test_prompt.prompt).await;
+        let gen_result =
+            generate_workflow_for_eval(&http_client, state.runner_api_port, &test_prompt.prompt)
+                .await;
 
         let gen_duration = gen_start.elapsed().as_millis() as i64;
 

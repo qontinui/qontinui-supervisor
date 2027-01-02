@@ -266,7 +266,7 @@ mod tests {
     async fn runner_on(port: u16) -> (SharedState, Arc<ManagedRunner>, tempfile::TempDir) {
         let (config, root) = crate::config::config_over_an_empty_runner_tree();
         let state: SharedState = Arc::new(SupervisorState::new(config));
-        let mut runner = crate::config::RunnerConfig::default_primary();
+        let mut runner = crate::config::RunnerConfig::test_primary();
         runner.port = port;
         let managed = Arc::new(ManagedRunner::new(runner, false));
         state

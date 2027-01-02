@@ -2015,7 +2015,7 @@ mod router_tests {
             cli_args: vec![],
             expo_dir: None,
             expo_port: 19000,
-            runners: vec![RunnerConfig::default_primary()],
+            runners: vec![RunnerConfig::test_primary()],
             build_pool: BuildPoolConfig::fixed(1),
             no_prewarm: false,
             no_webview: true,

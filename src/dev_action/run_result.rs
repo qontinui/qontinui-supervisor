@@ -430,7 +430,7 @@ mod tests {
 
         let (config, _root) = crate::config::config_over_an_empty_runner_tree();
         let state: SharedState = Arc::new(crate::state::SupervisorState::new(config));
-        let runner = crate::config::RunnerConfig::default_primary();
+        let runner = crate::config::RunnerConfig::test_primary();
         let id = runner.id.clone();
         let managed = Arc::new(ManagedRunner::new(runner, false));
         state

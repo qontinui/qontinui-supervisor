@@ -1075,7 +1075,7 @@ pub fn spawn_health_cache_refresher(state: Arc<SupervisorState>) -> tokio::task:
 
             // If no runners exist, check legacy ports
             if runners.is_empty() {
-                let runner_port = crate::config::RUNNER_API_PORT;
+                let runner_port = state.runner_api_port;
 
                 primary_health = CachedPortHealth {
                     runner_port_open: port::is_port_listening(runner_port),

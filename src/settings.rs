@@ -497,7 +497,7 @@ mod tests {
     }
 
     fn named_config(id: &str, name: &str, port: u16) -> RunnerConfig {
-        let mut config = RunnerConfig::default_primary();
+        let mut config = RunnerConfig::test_primary();
         config.id = id.to_string();
         config.name = name.to_string();
         config.port = port;

@@ -2342,7 +2342,7 @@ async fn insert_runner_with_binding(
     binding: Option<crate::state::PreviewBinding>,
 ) -> String {
     let id = format!("test-{}", port);
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = id.clone();
     config.name = id.clone();
     config.port = port;
@@ -2375,7 +2375,7 @@ fn make_state_at(root: &std::path::Path) -> crate::state::SharedState {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 19000,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![RunnerConfig::test_primary()],
         build_pool: BuildPoolConfig::fixed(1),
         no_prewarm: true,
         no_webview: true,
@@ -2624,7 +2624,7 @@ fn make_state() -> crate::state::SharedState {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 19000,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![RunnerConfig::test_primary()],
         build_pool: BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,
@@ -2738,7 +2738,7 @@ async fn insert_temp_runner_owned(
     requester: Option<&str>,
 ) -> String {
     let id = format!("test-{}", port);
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = id.clone();
     config.name = id.clone();
     config.port = port;
@@ -2803,7 +2803,7 @@ async fn insert_wedged_runner(
     last_seen: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let id = format!("wedged-{port}");
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = id.clone();
     config.name = id.clone();
     config.port = port;
@@ -2830,7 +2830,7 @@ async fn list_runners_reports_a_deaf_but_listening_runner_as_wedged() {
     use axum::extract::State;
     let state = make_state();
     let last_seen = chrono::Utc::now() - chrono::Duration::hours(14);
-    let id = insert_wedged_runner(&state, 9876, last_seen).await;
+    let id = insert_wedged_runner(&state, crate::test_ports::unheld_port(), last_seen).await;
 
     let resp = super::list_runners(State(state.clone()))
         .await
@@ -2867,7 +2867,8 @@ async fn list_runners_reports_a_deaf_but_listening_runner_as_wedged() {
 async fn every_runner_row_carries_a_liveness_object_with_a_state_string() {
     use axum::extract::State;
     let state = make_state(); // already seeds the configured primary
-    let wedged_id = insert_wedged_runner(&state, 9876, chrono::Utc::now()).await;
+    let wedged_id =
+        insert_wedged_runner(&state, crate::test_ports::unheld_port(), chrono::Utc::now()).await;
     let temp_id = insert_temp_runner_owned(&state, 9877, None).await;
 
     let resp = super::list_runners(State(state.clone()))
@@ -3350,7 +3351,7 @@ fn spawn_in_flight_guard_is_armed_once_at_the_placeholder_insert() {
 /// The RAII guard sets the marker and clears it on drop.
 #[test]
 fn spawn_in_flight_guard_clears_the_marker_on_drop() {
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = "test-guard".to_string();
     let managed = std::sync::Arc::new(crate::state::ManagedRunner::new_with_log_dir(
         config, false, None,
@@ -3740,7 +3741,7 @@ async fn restart_202_names_live_tree_for_a_non_primary_runner() {
         kind: qontinui_types::wire::runner_kind::RunnerKind::Named {
             name: "Named test".to_string(),
         },
-        ..crate::config::RunnerConfig::default_primary()
+        ..crate::config::RunnerConfig::test_primary()
     };
     state.runners.write().await.insert(
         config.id.clone(),
@@ -3805,7 +3806,7 @@ async fn rebuild_and_restart_202_names_live_tree_for_a_non_primary_runner() {
         kind: qontinui_types::wire::runner_kind::RunnerKind::Named {
             name: "Named test".to_string(),
         },
-        ..crate::config::RunnerConfig::default_primary()
+        ..crate::config::RunnerConfig::test_primary()
     };
     state.runners.write().await.insert(
         config.id.clone(),
@@ -4156,7 +4157,7 @@ async fn a_live_process_that_never_answers_reaches_the_unresponsive_arm() {
     ];
 
     for case in cases {
-        let mut config = crate::config::RunnerConfig::default_primary();
+        let mut config = crate::config::RunnerConfig::test_primary();
         config.id = id.to_string();
         config.port = dead_port;
         let managed = Arc::new(crate::state::ManagedRunner::new(config, false));
@@ -4372,7 +4373,7 @@ async fn a_runner_a_start_holds_is_neither_deleted_nor_purged() {
     ] {
         let (config, _root) = crate::config::config_over_an_empty_runner_tree();
         let state: crate::state::SharedState = Arc::new(crate::state::SupervisorState::new(config));
-        let mut runner = crate::config::RunnerConfig::default_primary();
+        let mut runner = crate::config::RunnerConfig::test_primary();
         runner.id = id.to_string();
         runner.name = id.to_string();
         runner.port = crate::test_ports::reserve_refused_port();
@@ -4660,7 +4661,7 @@ fn spawn_bodies_default_fresh_device_identity_to_false() {
 /// the flag across a settings round-trip (a restart re-projects nothing).
 #[test]
 fn runner_config_persists_the_flag_only_when_set() {
-    let mut cfg = crate::config::RunnerConfig::default_primary();
+    let mut cfg = crate::config::RunnerConfig::test_primary();
     let unflagged = serde_json::to_value(&cfg).unwrap();
     assert!(
         unflagged.get("fresh_device_identity").is_none(),
@@ -4922,7 +4923,7 @@ async fn probe_stores_a_panic_from_this_spawn_however_long_the_probe_ran() {
         let (state, root) = state_over_an_empty_runner_tree();
         let dead_port = crate::test_ports::reserve_refused_port();
         let id = "test-probe-panic";
-        let mut config = crate::config::RunnerConfig::default_primary();
+        let mut config = crate::config::RunnerConfig::test_primary();
         config.id = id.to_string();
         config.port = dead_port;
         config.kind = super::RunnerKind::Temp { id: id.to_string() };
@@ -5031,7 +5032,7 @@ async fn a_boot_panic_survives_the_teardown_panic_that_overwrote_the_log() {
     let (state, root) = state_over_an_empty_runner_tree();
     let dead_port = crate::test_ports::reserve_refused_port();
     let id = "test-boot-panic-kept";
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = id.to_string();
     config.port = dead_port;
     config.kind = super::RunnerKind::Temp { id: id.to_string() };
@@ -5392,7 +5393,7 @@ async fn register_dead_unprotected_named_runner(
             name: id.to_string(),
         },
         protected: false,
-        ..crate::config::RunnerConfig::default_primary()
+        ..crate::config::RunnerConfig::test_primary()
     };
     let managed = Arc::new(crate::state::ManagedRunner::new(config, false));
     state
@@ -5678,7 +5679,7 @@ async fn early_log_route_names_each_outcome() {
     let call = early_log_call;
 
     let state = make_state();
-    let primary = crate::config::RunnerConfig::default_primary().id;
+    let primary = crate::config::RunnerConfig::test_primary().id;
     let managed = state
         .get_runner(&primary)
         .await
@@ -5737,7 +5738,7 @@ async fn early_log_call(state: &crate::state::SharedState, id: &str) -> (u16, se
 #[tokio::test]
 async fn early_log_route_reads_the_stopped_cache_and_survives_bad_files() {
     let state = make_state();
-    let primary = crate::config::RunnerConfig::default_primary().id;
+    let primary = crate::config::RunnerConfig::test_primary().id;
     let managed = state
         .get_runner(&primary)
         .await
@@ -6059,7 +6060,7 @@ async fn reserve_spawn_test_placeholder(
     port: u16,
 ) -> (String, Arc<crate::state::ManagedRunner>) {
     let id = format!("test-{}", super::uuid_simple());
-    let mut config = crate::config::RunnerConfig::default_primary();
+    let mut config = crate::config::RunnerConfig::test_primary();
     config.id = id.clone();
     config.name = crate::process::temp_runner_instance_name(&id);
     config.port = port;
@@ -6897,7 +6898,7 @@ async fn a_refused_spawn_named_keeps_app_data_that_predates_its_start() {
 /// Register a stopped named runner called `name` directly in the registry,
 /// as a settings row loaded at startup would be.
 async fn register_named(state: &crate::state::SharedState, id: &str, name: &str) {
-    let mut runner = crate::config::RunnerConfig::default_primary();
+    let mut runner = crate::config::RunnerConfig::test_primary();
     runner.id = id.to_string();
     runner.name = name.to_string();
     runner.port = crate::test_ports::unheld_port();
@@ -6973,7 +6974,7 @@ async fn spawn_named_refuses_a_colliding_name_and_keeps_the_first_runners_tree()
 /// no `instance-<name>` tree and blocks no named runner's name.
 #[test]
 fn the_primary_holds_no_runner_name() {
-    let mut primary = crate::config::RunnerConfig::default_primary();
+    let mut primary = crate::config::RunnerConfig::test_primary();
     primary.name = "Primary".to_string();
     let mut runners = std::collections::HashMap::new();
     runners.insert(
@@ -7004,7 +7005,7 @@ fn instance_trees_shared_follows_the_filesystems_case_rule() {
 #[tokio::test]
 async fn spawn_named_refuses_a_persisted_colliding_row_before_it_starts() {
     let (state, _root) = state_over_an_empty_runner_tree();
-    let mut row = crate::config::RunnerConfig::default_primary();
+    let mut row = crate::config::RunnerConfig::test_primary();
     row.id = "named-9877-persisted".to_string();
     row.name = "held".to_string();
     row.port = crate::test_ports::unheld_port();

@@ -1,15 +1,16 @@
 //! Integration tests for the build-artifact footprint surface, disk guard,
 //! and prune endpoints (plan `2026-06-05-supervisor-build-artifact-footprint`).
 
+mod common;
+
 use std::sync::{Arc, OnceLock};
 
 use qontinui_supervisor::build_monitor::{
     available_commit_bytes, available_phys_bytes, check_disk_guard, disk_guard_allows,
     format_pool_reading, ram_guard_allows, total_phys_bytes,
 };
-use qontinui_supervisor::config::{RunnerConfig, SupervisorConfig};
+use qontinui_supervisor::config::SupervisorConfig;
 use qontinui_supervisor::error::SupervisorError;
-use qontinui_supervisor::state::SupervisorState;
 
 /// Serializes the tests that mutate the process-global
 /// `QONTINUI_SUPERVISOR_MIN_FREE_DISK_GB` env var. Without this, the parallel
@@ -40,7 +41,7 @@ fn config_under(base: &std::path::Path) -> SupervisorConfig {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: qontinui_supervisor::config::BuildPoolConfig::fixed(2),
         no_prewarm: true,
         no_webview: true,
@@ -230,7 +231,7 @@ fn ram_probe_reports_a_plausible_value() {
 #[tokio::test]
 async fn footprint_cache_starts_empty_then_refreshes() {
     let tmp = tempfile::tempdir().unwrap();
-    let state = Arc::new(SupervisorState::new(config_under(tmp.path())));
+    let state = Arc::new(common::new_state(config_under(tmp.path())));
 
     // Empty until first refresh.
     assert!(state.footprint.read().await.is_none());
@@ -257,7 +258,7 @@ async fn footprint_cache_starts_empty_then_refreshes() {
 async fn disk_guard_refuses_with_structured_footprint() {
     // Force the guard to fire by setting an absurd minimum.
     let tmp = tempfile::tempdir().unwrap();
-    let state = Arc::new(SupervisorState::new(config_under(tmp.path())));
+    let state = Arc::new(common::new_state(config_under(tmp.path())));
     // Populate the footprint cache so the refusal embeds it.
     let _ = state.refresh_footprint().await;
 
@@ -305,7 +306,7 @@ async fn builds_endpoint_includes_footprint_after_refresh() {
     use tower::ServiceExt;
 
     let tmp = tempfile::tempdir().unwrap();
-    let state = Arc::new(SupervisorState::new(config_under(tmp.path())));
+    let state = Arc::new(common::new_state(config_under(tmp.path())));
 
     let app = Router::new()
         .route(
@@ -340,7 +341,7 @@ async fn clean_slot_refuses_active_build() {
     use qontinui_supervisor::state::BuildInfo;
 
     let tmp = tempfile::tempdir().unwrap();
-    let state = Arc::new(SupervisorState::new(config_under(tmp.path())));
+    let state = Arc::new(common::new_state(config_under(tmp.path())));
 
     // Mark slot 0 busy with an active build.
     {
@@ -386,7 +387,7 @@ async fn clean_slot_refuses_active_build() {
 #[tokio::test]
 async fn clean_slot_empties_idle_slot_and_reports_bytes() {
     let tmp = tempfile::tempdir().unwrap();
-    let state = Arc::new(SupervisorState::new(config_under(tmp.path())));
+    let state = Arc::new(common::new_state(config_under(tmp.path())));
 
     // Seed slot 1 with junk; slot exe absent so no holder refusal.
     let slot1_debug = state.config.runner_slot_target_dir(1).join("debug");
@@ -430,7 +431,7 @@ async fn clean_slot_empties_idle_slot_and_reports_bytes() {
 #[tokio::test]
 async fn disk_guard_zero_disables() {
     let tmp = tempfile::tempdir().unwrap();
-    let state = Arc::new(SupervisorState::new(config_under(tmp.path())));
+    let state = Arc::new(common::new_state(config_under(tmp.path())));
     let _env = min_free_disk_env_lock().lock().await;
     std::env::set_var("QONTINUI_SUPERVISOR_MIN_FREE_DISK_GB", "0");
     let result = check_disk_guard(&state).await;

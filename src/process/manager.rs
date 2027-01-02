@@ -4109,25 +4109,24 @@ pub(crate) fn apply_non_primary_instance_env_with(
 }
 
 /// The primary runner a secondary is told about (`QONTINUI_PRIMARY_PORT`): the
-/// registered primary's port, else the conventional default. (The window
-/// placement GET, `env_forwarders::WindowPositionEnv`, asks
-/// `SupervisorState::runner_api_port` instead, which a unit-test state starts
-/// on a refused port.)
+/// registered primary's port, else `SupervisorState::runner_api_port`: 9876 in
+/// production, a refused port in a unit-test state. (The window placement GET,
+/// `env_forwarders::WindowPositionEnv`, always asks that field.)
 ///
 /// A running supervisor always has a registered primary, whoever started the
 /// runner itself: `SupervisorConfig::from_args` seeds
 /// `RunnerConfig::default_primary` (9876), `main` puts it back when saved
 /// settings carry runners but no primary, and `DELETE /runners/{id}` refuses
 /// the primary. So the default answers only a state built with no primary,
-/// which `main`, the one production builder of a state, never makes. A test
-/// state registers its primary on a port of its choosing, so a test's spawn
-/// names that port and never a live primary on 9876.
+/// which `main`, the one production builder of a state, never makes. In a
+/// unit-test build `from_args` seeds `RunnerConfig::test_primary` instead, so a
+/// test's spawn never names a live primary on 9876.
 pub(crate) async fn primary_runner_port(state: &SharedState) -> u16 {
     state
         .get_primary()
         .await
         .map(|p| p.config.port)
-        .unwrap_or(crate::config::DEFAULT_RUNNER_API_PORT)
+        .unwrap_or(state.runner_api_port)
 }
 
 /// Start exe mode for a specific runner with port/name env vars.

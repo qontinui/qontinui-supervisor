@@ -1455,7 +1455,7 @@ mod tests {
     /// A primary snapshot with every field at a neutral value.
     fn cached_primary_snapshot() -> CachedRunnerHealth {
         CachedRunnerHealth {
-            id: crate::config::RunnerConfig::default_primary().id,
+            id: crate::config::RunnerConfig::test_primary().id,
             name: "Primary".to_string(),
             port: RUNNER_API_PORT,
             kind: RunnerKind::Primary,
@@ -1505,7 +1505,7 @@ mod tests {
             expo_port: 8081,
             runners: vec![RunnerConfig {
                 server_mode,
-                ..RunnerConfig::default_primary()
+                ..RunnerConfig::test_primary()
             }],
             build_pool: BuildPoolConfig::fixed(1),
             no_prewarm: true,

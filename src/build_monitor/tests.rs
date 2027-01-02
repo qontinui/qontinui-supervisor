@@ -1180,7 +1180,7 @@ fn lkg_test_state(workspace_root: &std::path::Path) -> SharedState {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![RunnerConfig::test_primary()],
         build_pool: BuildPoolConfig::fixed(1),
         no_prewarm: true,
         no_webview: true,

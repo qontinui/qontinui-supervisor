@@ -1,9 +1,10 @@
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use qontinui_supervisor::config::{RunnerConfig, SupervisorConfig};
+use qontinui_supervisor::config::SupervisorConfig;
 use qontinui_supervisor::health_cache::CachedPortHealth;
-use qontinui_supervisor::state::SupervisorState;
 
 fn test_config() -> SupervisorConfig {
     SupervisorConfig {
@@ -18,7 +19,7 @@ fn test_config() -> SupervisorConfig {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: qontinui_supervisor::config::BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,
@@ -30,9 +31,24 @@ fn test_config() -> SupervisorConfig {
     }
 }
 
+/// The library is compiled here without `cfg(test)`, so only `tests/common`
+/// keeps a test off the live runner's port.
+#[tokio::test]
+async fn a_fresh_integration_test_state_is_off_the_live_port() {
+    let live = qontinui_supervisor::config::RUNNER_API_PORT;
+    let state = common::new_state(test_config());
+    assert_ne!(state.runner_api_port, live);
+    for runner in state.runners.read().await.values() {
+        assert_ne!(runner.config.port, live);
+    }
+    let refused = std::net::TcpStream::connect(("127.0.0.1", state.runner_api_port))
+        .expect_err("nothing listens");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
 #[tokio::test]
 async fn test_state_creation() {
-    let state = SupervisorState::new(test_config());
+    let state = common::new_state(test_config());
 
     // Runner starts as not running
     let runner = state.runner.read().await;
@@ -69,7 +85,7 @@ async fn test_state_creation() {
 
 #[tokio::test]
 async fn test_notify_health_change() {
-    let state = Arc::new(SupervisorState::new(test_config()));
+    let state = Arc::new(common::new_state(test_config()));
     let mut rx = state.health_tx.subscribe();
 
     // Sending should not panic even with a subscriber
@@ -81,7 +97,7 @@ async fn test_notify_health_change() {
 
 #[tokio::test]
 async fn test_health_broadcast_multiple_receivers() {
-    let state = Arc::new(SupervisorState::new(test_config()));
+    let state = Arc::new(common::new_state(test_config()));
     let mut rx1 = state.health_tx.subscribe();
     let mut rx2 = state.health_tx.subscribe();
 
@@ -93,7 +109,7 @@ async fn test_health_broadcast_multiple_receivers() {
 
 #[tokio::test]
 async fn test_cached_health_default() {
-    let state = SupervisorState::new(test_config());
+    let state = common::new_state(test_config());
     let cached = state.cached_health.read().await;
 
     assert!(!cached.runner_port_open);
@@ -115,7 +131,7 @@ fn test_cached_port_health_clone() {
 
 #[tokio::test]
 async fn test_cached_port_health_update() {
-    let state = SupervisorState::new(test_config());
+    let state = common::new_state(test_config());
 
     // Default is all false
     {
@@ -143,7 +159,7 @@ async fn test_cached_port_health_update() {
 
 #[tokio::test]
 async fn test_health_cache_notify() {
-    let state = Arc::new(SupervisorState::new(test_config()));
+    let state = Arc::new(common::new_state(test_config()));
     let state_clone = state.clone();
 
     // Spawn a task that waits for notification

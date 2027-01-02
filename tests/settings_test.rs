@@ -1,3 +1,5 @@
+mod common;
+
 use qontinui_supervisor::settings::{load_settings, save_settings, PersistentSettings};
 use tempfile::TempDir;
 
@@ -57,7 +59,7 @@ fn test_partial_settings() {
     assert!(loaded.auto_debug_enabled.is_none());
 }
 
-use qontinui_supervisor::config::{RunnerConfig, SupervisorConfig};
+use qontinui_supervisor::config::SupervisorConfig;
 use std::path::{Path, PathBuf};
 
 /// Build a `SupervisorConfig` with the given project dir + dev-logs dir.
@@ -75,7 +77,7 @@ fn make_config(project_dir: PathBuf, dev_logs_dir: PathBuf) -> SupervisorConfig 
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: qontinui_supervisor::config::BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,
@@ -294,7 +296,7 @@ fn test_migration_skipped_when_per_instance_file_exists() {
         ai_provider: Some("gemini".to_string()),
         ai_model: None,
         auto_debug_enabled: None,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
     };
     save_settings(&path, &pre);
 

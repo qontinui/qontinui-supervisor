@@ -67,37 +67,74 @@ pub(crate) struct FileScan {
     pub(crate) mod_decls: Vec<ModDecl>,
 }
 
+/// One item of a file, as [`walk`] hands it out: a function, or any item that is
+/// not a module, an `impl` or a `trait` (those are walked into).
+pub(super) struct Item<'a, 't> {
+    /// A function's name, the name of the other item, or `use`.
+    pub(super) name: String,
+    /// Whether it is test code.
+    pub(super) test: bool,
+    /// The item, its own attributes included.
+    pub(super) trees: &'a [TokenTree<'t>],
+}
+
 /// Scan one source file. With `whole_file_is_test` every item is test code (an
 /// integration test, a module compiled only for tests); otherwise only test
 /// items are. `None` when the file does not lex or its delimiters do not
 /// balance.
 pub(crate) fn scan(text: &str, whole_file_is_test: bool) -> Option<FileScan> {
+    let mut binds = Vec::new();
+    let mod_decls = walk(text, whole_file_is_test, &mut |item| {
+        if item.test {
+            port_zero_binds(item.trees, &item.name, &mut binds);
+        }
+    })?;
+    binds.sort_by_key(|b| b.line);
+    Some(FileScan { binds, mod_decls })
+}
+
+/// Hand every item of one source file to `visit`, test code or not, and return
+/// the file's module declarations. `whole_file_is_test` and `None` are as for
+/// [`scan`].
+pub(super) fn walk(
+    text: &str,
+    whole_file_is_test: bool,
+    visit: &mut dyn FnMut(Item<'_, '_>),
+) -> Option<Vec<ModDecl>> {
     let tokens = tokens(text)?;
     let trees = token_trees(&tokens)?;
-    let mut scan = FileScan::default();
-    walk_items(&trees, whole_file_is_test, &[], &mut scan);
-    scan.binds.sort_by_key(|b| b.line);
-    Some(scan)
+    let mut mod_decls = Vec::new();
+    walk_items(&trees, whole_file_is_test, &[], &mut mod_decls, visit);
+    Some(mod_decls)
 }
 
 /// Walk an item list (a file, a module, an `impl` or a `trait` body): record
-/// its module declarations, and the port-0 binds in each of its test items.
-/// `test` is whether the whole list is test code.
-fn walk_items(trees: &[TokenTree<'_>], mut test: bool, path: &[String], scan: &mut FileScan) {
+/// its module declarations, and hand each of its items to `visit`. `test` is
+/// whether the whole list is test code.
+fn walk_items(
+    trees: &[TokenTree<'_>],
+    mut test: bool,
+    path: &[String],
+    mod_decls: &mut Vec<ModDecl>,
+    visit: &mut dyn FnMut(Item<'_, '_>),
+) {
     let mut i = 0;
     let mut attribute_test = false;
+    let mut attributes_from = None;
     while i < trees.len() {
         if let Some((next, inner, attr_test)) = attribute(trees, i) {
             if inner {
                 test |= attr_test;
             } else {
                 attribute_test |= attr_test;
+                attributes_from.get_or_insert(i);
             }
             i = next;
             continue;
         }
         let item_test = test || attribute_test;
         attribute_test = false;
+        let start = attributes_from.take().unwrap_or(i);
         let keyword = skip_qualifiers(trees, i);
         let Some(head) = trees.get(keyword) else {
             break;
@@ -108,13 +145,13 @@ fn walk_items(trees: &[TokenTree<'_>], mut test: bool, path: &[String], scan: &m
                 Some(group) if group.delimiter() == Some(b'{') => {
                     let mut inner_path = path.to_vec();
                     inner_path.push(name);
-                    walk_items(group.inner(), item_test, &inner_path, scan);
+                    walk_items(group.inner(), item_test, &inner_path, mod_decls, visit);
                     i = keyword + 3;
                 }
                 _ => {
                     let mut decl_path = path.to_vec();
                     decl_path.push(name);
-                    scan.mod_decls.push(ModDecl {
+                    mod_decls.push(ModDecl {
                         path: decl_path,
                         test: item_test,
                     });
@@ -126,7 +163,7 @@ fn walk_items(trees: &[TokenTree<'_>], mut test: bool, path: &[String], scan: &m
         if head.is_ident("impl") || head.is_ident("trait") {
             match first_brace(trees, keyword + 1) {
                 Some(body) => {
-                    walk_items(trees[body].inner(), item_test, path, scan);
+                    walk_items(trees[body].inner(), item_test, path, mod_decls, visit);
                     i = body + 1;
                 }
                 None => i = item_end(trees, keyword),
@@ -138,9 +175,15 @@ fn walk_items(trees: &[TokenTree<'_>], mut test: bool, path: &[String], scan: &m
         } else {
             item_end(trees, keyword)
         };
-        if item_test {
-            port_zero_binds(&trees[keyword..end], &name, &mut scan.binds);
-        }
+        visit(Item {
+            name: if head.is_ident("use") {
+                "use".to_string()
+            } else {
+                name
+            },
+            test: item_test,
+            trees: &trees[start..end],
+        });
         i = end.max(i + 1);
     }
 }
@@ -386,16 +429,35 @@ fn split<'a, 't>(trees: &'a [TokenTree<'t>], sep: &str) -> Vec<&'a [TokenTree<'t
 }
 
 /// The port-0 binds in the test code of every `.rs` file under `root`'s `src/`
-/// and `tests/`, keyed by its path relative to `root` with `/` separators;
-/// `None` for a file that could not be read or does not lex, and for a directory
-/// that could not be listed (`src` and `tests` themselves included), so nothing
-/// the scan could not read passes as a file with no binds.
+/// and `tests/`, keyed as [`crate_files`] keys them; `None` for a file that could
+/// not be read or does not lex, and for a directory that could not be listed, so
+/// nothing the scan could not read passes as a file with no binds.
+pub(crate) fn scan_crate(root: &Path) -> BTreeMap<String, Option<Vec<Bind>>> {
+    crate_files(root)
+        .into_iter()
+        .map(|(key, file)| {
+            let found = file.and_then(|f| scan(&f.text, f.whole_file_is_test));
+            (key, found.map(|s| s.binds))
+        })
+        .collect()
+}
+
+/// A source file's text, and whether all of it is test code.
+pub(super) struct CrateFile {
+    pub(super) text: String,
+    pub(super) whole_file_is_test: bool,
+}
+
+/// Every `.rs` file under `root`'s `src/` and `tests/`, keyed by its path
+/// relative to `root` with `/` separators; `None` for a file that could not be
+/// read, and for a directory that could not be listed (`src` and `tests`
+/// themselves included).
 ///
 /// A file is test code as a whole when it sits under `tests/`, opens with
 /// `#![cfg(test)]` ([`is_test_only_file`]), or is the file of a module declared
 /// `#[cfg(test)] mod NAME;` (or declared at all inside such a file); in every
 /// other file only test items are.
-pub(crate) fn scan_crate(root: &Path) -> BTreeMap<String, Option<Vec<Bind>>> {
+pub(super) fn crate_files(root: &Path) -> BTreeMap<String, Option<CrateFile>> {
     let (src, unlisted_src) = rust_files(&root.join("src"));
     let (tests, unlisted_tests) = rust_files(&root.join("tests"));
     let texts: BTreeMap<&PathBuf, Option<String>> = src
@@ -446,10 +508,11 @@ pub(crate) fn scan_crate(root: &Path) -> BTreeMap<String, Option<Vec<Bind>>> {
     texts
         .iter()
         .map(|(path, text)| {
-            let found = text
-                .as_deref()
-                .and_then(|text| scan(text, whole.contains(path)));
-            (key_of(path), found.map(|s| s.binds))
+            let file = text.as_ref().map(|text| CrateFile {
+                text: text.clone(),
+                whole_file_is_test: whole.contains(path),
+            });
+            (key_of(path), file)
         })
         .chain(unlisted)
         .collect()
