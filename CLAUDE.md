@@ -503,6 +503,14 @@ stay on `dev`, unchanged.
   `runners[]` row's `build_profile`, read from the runner's own `/health`
   `buildProfile`. `null` is UNKNOWN (a runner predating the field), never
   `debug`.
+- **Staleness and the dashboard follow the primary's profile.** `/builds`
+  `origin_main_drift` (and its probe) is computed for the LKG of the
+  CONFIGURED primary profile (`BuildPool::primary_lkg_sha`), not the dev LKG
+  temp-runner builds advance; with no such LKG sha recorded the probe reads
+  `pending`, or `superseded_lkg_moved` when an earlier reading is cached. On the primary row the dashboard badges an observed profile that
+  differs from `/builds` `primary_build_dir.profile`, and for a
+  `release-checked` primary it ignores `pool_behind_local_build` (the primary
+  runs no slot) and shows `lkg_release_checked`.
 
 ## Serving-watchdog environment
 

@@ -426,6 +426,24 @@ describe('Dashboard — build staleness', () => {
     expect(rebuild.getAttribute('title')).toContain('rebuilds origin/main (not your working tree)');
   });
 
+  it('ignores the slot finding for an optimized primary and shows its debug build', async () => {
+    vi.mocked(api.listRunners).mockResolvedValue([
+      { ...PRIMARY_RUNNER, build_profile: 'debug' },
+    ] as never);
+    vi.mocked(api.builds).mockResolvedValue({
+      ...CLEAN_BUILDS,
+      primary_build_dir: { profile: 'release-checked' },
+      pool_behind_local_build: { picked_slot_id: 0, adopted: false, message: 'slot finding' },
+    } as never);
+    renderDashboard();
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('build-profile-badge-primary')).toHaveTextContent('debug build'),
+    );
+    await vi.waitFor(() =>
+      expect(screen.queryByTestId('build-staleness-badge-primary')).not.toBeInTheDocument(),
+    );
+  });
+
   it('hides the badge and leaves the Rebuild tooltip alone when the pool is clean', async () => {
     vi.mocked(api.listRunners).mockResolvedValue([PRIMARY_RUNNER] as never);
     // `vi.clearAllMocks()` clears calls, not implementations — re-pin the

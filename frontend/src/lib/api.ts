@@ -182,13 +182,15 @@ export interface StaleBinarySummary {
   running_mtime_ms: number;
   /// Unix millis of the newest `target-pool/slot-*/debug/qontinui-runner.exe`.
   slot_mtime_ms: number;
-  /// Which slot (0, 1, 2, ...) holds the newer build.
+  /// Which slot (0, 1, 2, ...) holds the newer build, or 255 for the
+  /// primary's own build dir (`target-pool/primary/`).
   slot_id: number;
   /// `slot_mtime - running_mtime` in whole seconds. Always > 30 when surfaced.
   age_delta_secs: number;
 }
 
-/// `origin_main_drift` on `GET /builds` — the pool's LKG sha versus
+/// `origin_main_drift` on `GET /builds` — the sha of the LKG in the primary's
+/// configured profile versus
 /// `origin/main`. Non-null ONLY when the cached probe is `fresh` AND the LKG
 /// is behind or diverged; `null` when up to date, pending, superseded or not
 /// computable — which is why `OriginMainDriftProbe` must be read beside it.
@@ -261,6 +263,11 @@ export interface BuildsResponse {
   origin_main_drift: OriginMainDrift | null;
   origin_main_drift_probe: OriginMainDriftProbe;
   pool_behind_local_build: PoolBehindLocalBuild | null;
+  /// The primary's own build dir and the profile it is configured to build
+  /// (`release-checked` or `dev`). Absent on an older supervisor.
+  primary_build_dir?: { profile: string };
+  /// The `release-checked` LKG; `lkg` above is the `dev` one.
+  lkg_release_checked?: LkgSummary | null;
   [key: string]: unknown;
 }
 
