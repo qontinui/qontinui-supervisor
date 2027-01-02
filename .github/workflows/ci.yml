@@ -1440,3 +1440,43 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      # The style values and the media list (frontend/design/). The kit has its
+      # own lock file and its own node_modules, so the app gains no dependency.
+      # Plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-
+      # and-the-overview-shows-it, Phase 7.
+      - name: Install design-kit (pinned by frontend/design/kit/package-lock.json)
+        id: design-kit
+        if: always()
+        timeout-minutes: 5
+        run: npm ci --prefix design/kit --no-audit --no-fund
+
+      # `compile --check`: src/design/ and design/compiled.json are a fresh
+      # compile of design/language.dtcg.json.
+      # `assets check`: every media file git tracks is declared. With a base, a
+      # file that is new since it must say where it comes from and by what right
+      # it is used. The checkout is shallow, so the base is fetched first. It
+      # also leaves no credentials behind (`persist-credentials: false`), and
+      # the fetch works without a login because this repo is public. A push to
+      # main and a workflow_dispatch have no base.
+      # Exit 3 (UNKNOWN: the tool could not measure) is red, like 1 and 2.
+      - name: Style values are current and every media file is declared
+        if: ${{ !cancelled() && steps.design-kit.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          PR_BASE: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          dk=design/kit/node_modules/.bin/design-kit
+          "$dk" compile --root . --out src/design --check
+          base=""
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            pull_request:*) base="$PR_BASE" ;;
+            push:refs/heads/merge-candidate*) base=main ;;
+          esac
+          if [ -n "$base" ]; then
+            git fetch --no-tags --depth=1 origin "+refs/heads/$base:refs/remotes/origin/$base"
+            "$dk" assets check --root . --base "origin/$base"
+          else
+            "$dk" assets check --root .
+          fi
