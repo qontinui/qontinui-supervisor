@@ -38,7 +38,15 @@ describe('BuildProfileBadge', () => {
   });
 
   it('warns on a debug build when the configured profile has not been read', () => {
-    draw('debug', undefined);
+    // Rendered directly: passing `undefined` to `draw` takes its default.
+    render(
+      <BuildProfileBadge
+        observed="debug"
+        configured={undefined}
+        apiResponding
+        runnerName="primary"
+      />,
+    );
     expect(screen.getByTestId(ID)).toHaveClass('badge-warning');
   });
 

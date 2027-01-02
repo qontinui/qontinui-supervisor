@@ -2925,7 +2925,7 @@ async fn every_runner_row_carries_build_profile_null_until_reported() {
             id: reporting.clone(),
             name: reporting.clone(),
             port: 9877,
-            kind: crate::config::RunnerKind::Temp {
+            kind: super::RunnerKind::Temp {
                 id: reporting.clone(),
             },
             running: true,
