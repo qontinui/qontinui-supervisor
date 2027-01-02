@@ -18,6 +18,11 @@
   --warning: var(--dk-color-semantic-warning);
   --danger: var(--dk-color-semantic-error);
   --font-mono: var(--dk-type-family-mono);
+  --text: var(--text-primary);
+  --bg: var(--bg-primary);
+  --info: var(--dk-color-semantic-info);
+  --danger-bg: var(--dk-color-semantic-error-faint);
+  --font-sans: var(--dk-type-family-sans);
 }
 
 * {
