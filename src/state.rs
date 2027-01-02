@@ -824,7 +824,8 @@ pub struct SupervisorState {
     /// `computed_at` so readers can judge staleness.
     pub footprint: RwLock<Option<crate::footprint::FootprintSnapshot>>,
 
-    /// Cached origin/main drift for the LKG sha, refreshed on a timer.
+    /// Cached origin/main drift for the primary's LKG sha
+    /// ([`BuildPool::primary_lkg_sha`]), refreshed on a timer.
     ///
     /// `GET /builds` used to compute this INLINE, and computing it runs
     /// `git fetch origin` -- a NETWORK call, with no deadline. Measured on this
@@ -1678,6 +1679,18 @@ impl BuildPool {
         }
     }
 
+    /// The sha of the LKG in the PRIMARY's configured profile: the build the
+    /// origin/main drift reading is about. The dev LKG is advanced by temp
+    /// runner builds, so for a `release-checked` primary it says nothing about
+    /// what the primary would fall back to or was built from.
+    pub async fn primary_lkg_sha(&self) -> Option<String> {
+        self.lkg_for(self.primary_slot.profile)
+            .read()
+            .await
+            .as_ref()
+            .and_then(|info| info.sha.clone())
+    }
+
     /// Scan slots and return a snapshot of (slot_id, Option<BuildInfo>) pairs
     /// for the `GET /builds` endpoint.
     pub async fn snapshot(&self) -> Vec<(usize, PathBuf, Option<BuildInfo>)> {
@@ -2319,13 +2332,7 @@ impl SupervisorState {
     /// `project_dir` has no parent), leaving any previous snapshot in place: a
     /// transiently missing LKG should not erase a good reading.
     pub async fn refresh_origin_drift(&self) -> Option<OriginDriftSnapshot> {
-        let lkg_sha: Option<String> = self
-            .build_pool
-            .last_known_good
-            .read()
-            .await
-            .as_ref()
-            .and_then(|info| info.sha.clone());
+        let lkg_sha = self.build_pool.primary_lkg_sha().await;
         let repo_root = self.config.project_dir.parent()?.to_path_buf();
         let sha = lkg_sha?;
 

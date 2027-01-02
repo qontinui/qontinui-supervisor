@@ -20,6 +20,7 @@ import { ConfirmDialog, confirm } from '../components/ConfirmDialog';
 import { SmallBtn } from '../components/SmallBtn';
 import { StatusDot } from '../components/StatusDot';
 import { RunnerStatusBadge } from '../components/RunnerStatusBadge';
+import { BuildProfileBadge } from '../components/BuildProfileBadge';
 import {
   BuildStalenessBadge,
   BuildsReading,
@@ -271,6 +272,9 @@ interface RunnerInstance {
   // The newest spawn is alive while the port is free and the API silent: a
   // runner that has not bound its listener. Optional for older supervisors.
   spawn_up?: boolean;
+  // The cargo profile the runner says it was built in (`debug`,
+  // `release-checked`, …). `null` is UNKNOWN; absent on an older supervisor.
+  build_profile?: string | null;
 }
 
 // ─── Per-runner watchdog badge (#111/#113 per-runner completion) ────────────
@@ -693,6 +697,14 @@ function PanicModal({
 // threshold — see `STALE_BINARY_THRESHOLD_SECS` in
 // `qontinui-supervisor/src/process/manager.rs`.
 
+/// The supervisor's id for the primary's own build dir, which is not a pool
+/// slot (`PRIMARY_BUILD_SLOT_ID` in `src/build_profile.rs`).
+const PRIMARY_BUILD_SLOT_ID = 255;
+
+function staleBuildDirName(slotId: number): string {
+  return slotId === PRIMARY_BUILD_SLOT_ID ? 'The primary build dir' : `Slot-${slotId}`;
+}
+
 function StaleBinaryBadge({
   stale,
   runnerName,
@@ -712,7 +724,7 @@ function StaleBinaryBadge({
   const slotAgeSecs = Math.max(0, Math.floor((now - stale.slot_mtime_ms) / 1000));
   const tooltip =
     `Running binary built ${formatRelativeAgeSecs(runningAgeSecs)} ago. ` +
-    `Slot-${stale.slot_id} has a newer build from ${formatRelativeAgeSecs(slotAgeSecs)} ago. ` +
+    `${staleBuildDirName(stale.slot_id)} has a newer build from ${formatRelativeAgeSecs(slotAgeSecs)} ago. ` +
     `Restart to pick it up.`;
 
   const handleClick = async (e: React.MouseEvent) => {
@@ -729,7 +741,7 @@ function StaleBinaryBadge({
     <button
       type="button"
       className="btn"
-      aria-label={`Runner ${runnerName} has a newer binary available in slot ${stale.slot_id} — click to restart`}
+      aria-label={`Runner ${runnerName} has a newer binary available in ${staleBuildDirName(stale.slot_id)} — click to restart`}
       title={tooltip}
       disabled={disabled}
       onClick={handleClick}
@@ -946,6 +958,18 @@ function RunnerRow({
               runnerName={r.name}
               onRestart={onRestart}
               disabled={actionsDisabled}
+            />
+          )}
+          {isPrimary && (
+            <BuildProfileBadge
+              observed={r.build_profile}
+              configured={
+                buildsReading.kind === 'ok'
+                  ? buildsReading.builds.primary_build_dir?.profile
+                  : undefined
+              }
+              apiResponding={r.api_responding}
+              runnerName={r.name}
             />
           )}
           {isPrimary && (

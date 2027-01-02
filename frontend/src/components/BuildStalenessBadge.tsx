@@ -84,6 +84,16 @@ function probeUnknownReason(probe: OriginMainDriftProbe | undefined | null): str
   return null;
 }
 
+/// An optimized primary is built into its own dir and never runs a pool slot,
+/// so the slot-vs-local-build finding says nothing about it.
+function isOptimizedPrimary(b: BuildsResponse): boolean {
+  return b.primary_build_dir?.profile === 'release-checked';
+}
+
+function primaryPoolFinding(b: BuildsResponse) {
+  return isOptimizedPrimary(b) ? null : b.pool_behind_local_build;
+}
+
 /// Pure verdict function, exported so the rules are unit-testable without
 /// rendering. Precedence: a positive proof of staleness wins over an
 /// unanswerable probe (a local build being ignored is a fact regardless of
@@ -98,7 +108,7 @@ export function deriveBuildStaleness(reading: BuildsReading): BuildStalenessVerd
   }
   const b = reading.builds;
   const reasons: string[] = [];
-  const pool = b.pool_behind_local_build;
+  const pool = primaryPoolFinding(b);
   if (pool) {
     reasons.push(
       pool.adopted
@@ -206,8 +216,9 @@ function BuildStalenessPanel({
   const builds = reading.kind === 'ok' ? reading.builds : null;
   const probe = builds?.origin_main_drift_probe ?? null;
   const drift = builds?.origin_main_drift ?? null;
-  const pool = builds?.pool_behind_local_build ?? null;
-  const lkg = builds?.lkg ?? null;
+  const pool = builds ? primaryPoolFinding(builds) : null;
+  const lkg =
+    (builds && isOptimizedPrimary(builds) ? builds.lkg_release_checked : builds?.lkg) ?? null;
   const now = Date.now();
   const lkgAgeSecs = lkg ? Math.max(0, Math.floor((now - Date.parse(lkg.built_at)) / 1000)) : null;
   const isWarn = verdict.verdict === 'warn';

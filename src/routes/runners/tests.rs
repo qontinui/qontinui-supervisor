@@ -2908,6 +2908,62 @@ async fn every_runner_row_carries_a_liveness_object_with_a_state_string() {
     );
 }
 
+/// The dashboard's runner rows come from `GET /runners`, so the profile the
+/// runner reports has to be on this row and not only on `GET /health`'s.
+#[tokio::test]
+async fn every_runner_row_carries_build_profile_null_until_reported() {
+    use axum::extract::State;
+    let state = make_state();
+    let reporting = insert_temp_runner_owned(&state, 9877, None).await;
+    let silent = insert_temp_runner_owned(&state, 9878, None).await;
+    // The profile arrives with the refresher's snapshot, as `ui_error` does.
+    state
+        .cached_runner_health
+        .write()
+        .await
+        .push(crate::health_cache::CachedRunnerHealth {
+            id: reporting.clone(),
+            name: reporting.clone(),
+            port: 9877,
+            kind: super::RunnerKind::Temp {
+                id: reporting.clone(),
+            },
+            running: true,
+            pid: None,
+            api_responding: true,
+            ui_error: None,
+            recent_crash: None,
+            derived_status: Default::default(),
+            watchdog: crate::routes::health::WatchdogHealth::unavailable(),
+            liveness: crate::state::RunnerLiveness::Responding,
+            answered_this_boot: None,
+            last_seen_responding_at: None,
+            port_open: true,
+            spawn_up: false,
+            frontend_ready: None,
+            frontend_state: None,
+            frontend_not_ready_since: None,
+            build_profile: Some("release-checked".to_string()),
+        });
+
+    let resp = super::list_runners(State(state.clone()))
+        .await
+        .expect("list must succeed");
+    let arr = resp.0.as_array().expect("array body").clone();
+    let row = |id: &str| {
+        arr.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("runner {id} is listed: {arr:?}"))
+            .clone()
+    };
+    assert_eq!(row(&reporting)["build_profile"], "release-checked");
+    assert_eq!(
+        row(&silent).get("build_profile"),
+        Some(&serde_json::Value::Null),
+        "an unreported profile is a present null, never absent or `debug`"
+    );
+}
+
 // ---------------------------------------------------------------------
 // Wire shape `GET /builds` owes the Phase 3 verification harness.
 //
@@ -3021,14 +3077,22 @@ async fn list_builds_marks_a_drift_reading_superseded_when_the_lkg_moved() {
     use axum::response::IntoResponse;
     let state = make_state();
 
-    *state.build_pool.last_known_good.write().await = Some(crate::state::LkgInfo {
+    use crate::build_profile::RunnerBuildProfile;
+    let lkg = |sha: &str, profile| crate::state::LkgInfo {
         built_at: chrono::Utc::now(),
         source_slot: 0,
         exe_size: 1,
-        sha: Some("bbbbbbbb".to_string()),
+        sha: Some(sha.to_string()),
         source: crate::process::manager::BuildSource::OriginMain,
-        profile: crate::build_profile::RunnerBuildProfile::Dev,
-    });
+        profile,
+    };
+    // The drift is about the PRIMARY's LKG (release-checked by default). The
+    // dev LKG still matches the reading: temp-runner builds move it, and it
+    // must not make the reading look current.
+    *state.build_pool.release_checked_lkg.write().await =
+        Some(lkg("bbbbbbbb", RunnerBuildProfile::ReleaseChecked));
+    *state.build_pool.last_known_good.write().await =
+        Some(lkg("aaaaaaaa", RunnerBuildProfile::Dev));
     // Reading was computed for a DIFFERENT sha than the LKG now records.
     *state.origin_drift.write().await = Some(crate::state::OriginDriftSnapshot {
         built_sha: "aaaaaaaa".to_string(),
