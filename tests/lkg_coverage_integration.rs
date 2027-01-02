@@ -9,6 +9,8 @@
 //! tests close that gap by constructing a real `SupervisorState`, seeding the
 //! LKG (or leaving it empty), and invoking the axum handler directly.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -17,7 +19,7 @@ use axum::extract::{RawQuery, State};
 use chrono::{DateTime, Utc};
 use tempfile::TempDir;
 
-use qontinui_supervisor::config::{BuildPoolConfig, RunnerConfig, SupervisorConfig};
+use qontinui_supervisor::config::{BuildPoolConfig, SupervisorConfig};
 use qontinui_supervisor::routes::lkg_coverage::lkg_coverage;
 use qontinui_supervisor::state::{LkgInfo, SharedState, SupervisorState};
 
@@ -37,7 +39,7 @@ fn config_with_project_dir(dir: PathBuf) -> SupervisorConfig {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,
@@ -51,7 +53,7 @@ fn config_with_project_dir(dir: PathBuf) -> SupervisorConfig {
 
 /// Build a `SharedState` rooted at `project_dir`, optionally seeding the LKG.
 async fn state_for(project_dir: PathBuf, lkg_at: Option<DateTime<Utc>>) -> SharedState {
-    let state = Arc::new(SupervisorState::new(config_with_project_dir(project_dir)));
+    let state = Arc::new(common::new_state(config_with_project_dir(project_dir)));
     if let Some(built_at) = lkg_at {
         *state.build_pool.last_known_good.write().await = Some(LkgInfo {
             built_at,

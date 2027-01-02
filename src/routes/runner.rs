@@ -1732,30 +1732,24 @@ mod tests {
     static BUILDING_TESTS: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-    fn test_state(root: &std::path::Path) -> SharedState {
-        test_state_on_port(root, crate::config::DEFAULT_RUNNER_API_PORT)
-    }
-
-    /// A [`test_state`] whose primary points at a port nothing holds and no
-    /// kernel allocation hands out ([`crate::test_ports::unheld_port`]).
+    /// A state whose primary is on a port nothing holds and no kernel
+    /// allocation hands out ([`RunnerConfig::test_primary`]).
     ///
-    /// Use this for any test that drives a restart to the point of running
+    /// A test here can drive a restart to the point of running
     /// `restart_readiness::enforce` **synchronously**. Against a dead port the
     /// gate takes its `every unknown refuses` arm (`CLAUDE.md`: *"No error path
-    /// resolves to 'safe'"*), which is the exact refusal these tests want —
-    /// reached deterministically, and without the test ever being one gate
-    /// verdict away from stopping a live runner that happens to be listening on
-    /// `DEFAULT_RUNNER_API_PORT` on the machine running the suite.
-    fn test_state_dead_runner_port(root: &std::path::Path) -> SharedState {
-        test_state_on_port(root, crate::test_ports::unheld_port())
-    }
-
-    fn test_state_on_port(root: &std::path::Path, runner_port: u16) -> SharedState {
-        Arc::new(SupervisorState::new(test_config(root, runner_port)))
+    /// resolves to 'safe'"*), which is the exact refusal these tests want,
+    /// reached deterministically, and no test is ever one gate verdict away from
+    /// stopping a live runner on the box running the suite.
+    fn test_state(root: &std::path::Path) -> SharedState {
+        Arc::new(SupervisorState::new(test_config(
+            root,
+            RunnerConfig::test_primary().port,
+        )))
     }
 
     fn test_config(root: &std::path::Path, runner_port: u16) -> SupervisorConfig {
-        let mut primary = RunnerConfig::default_primary();
+        let mut primary = RunnerConfig::test_primary();
         primary.port = runner_port;
         SupervisorConfig {
             project_dir: root.join("src-tauri"),
@@ -1914,7 +1908,7 @@ mod tests {
     #[tokio::test]
     async fn rebuild_when_idle_202_echoes_origin_main_build_source() {
         let tmp = TempDir::new().expect("tempdir");
-        let state = test_state_dead_runner_port(tmp.path());
+        let state = test_state(tmp.path());
 
         let resp = rebuild_when_idle(State(state.clone()), OptionalJson(None))
             .await
@@ -2373,7 +2367,7 @@ mod tests {
     #[tokio::test]
     async fn sync_restart_failure_records_a_non_confirmed_terminal_result() {
         let tmp = TempDir::new().expect("tempdir");
-        let state = test_state_dead_runner_port(tmp.path());
+        let state = test_state(tmp.path());
         // Evidence of life on a port nothing answers is the gate's UNKNOWN
         // signature, and every UNKNOWN refuses. Without `running = true` the
         // gate's `runner_not_running` exemption short-circuits it and the

@@ -25,6 +25,8 @@
 //! the high-value test targets; the success path is covered by the
 //! /manual-test-coord skill's first live run.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,7 +41,7 @@ use qontinui_supervisor::config::{BuildPoolConfig, RunnerConfig, SupervisorConfi
 use qontinui_supervisor::routes::runners_pair::{
     pair_with_token, pair_with_token_copying_into, PairWithTokenRequest, PRIVATE_CLI_COPY_PREFIX,
 };
-use qontinui_supervisor::state::{SharedState, SupervisorState};
+use qontinui_supervisor::state::SharedState;
 
 fn test_config() -> SupervisorConfig {
     // The project_dir path is required to exist for `runner_npm_dir` to
@@ -62,7 +64,7 @@ fn test_config() -> SupervisorConfig {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: BuildPoolConfig::fixed(1),
         no_prewarm: true,
         no_webview: true,
@@ -75,7 +77,7 @@ fn test_config() -> SupervisorConfig {
 }
 
 fn build_app() -> (Router, SharedState) {
-    let state = Arc::new(SupervisorState::new(test_config()));
+    let state = Arc::new(common::new_state(test_config()));
     let router = Router::new()
         .route("/runners/pair-with-token", post(pair_with_token))
         .with_state(state.clone());
@@ -224,9 +226,9 @@ async fn external_target_runner_id_is_rejected() {
         name: "User Runner".to_string(),
         port: 9890,
         kind: qontinui_types::wire::runner_kind::RunnerKind::External,
-        ..RunnerConfig::default_primary()
+        ..common::test_primary()
     });
-    let state = Arc::new(SupervisorState::new(config));
+    let state = Arc::new(common::new_state(config));
     let app = Router::new()
         .route("/runners/pair-with-token", post(pair_with_token))
         .with_state(state);
@@ -303,7 +305,7 @@ async fn cli_exit_nonzero_surfaces_as_pair_cli_failed() {
     // captured (empty) stderr.
     let tmp = tempfile::tempdir().expect("tempdir");
     let stub_path = write_failing_stub(tmp.path());
-    let state = Arc::new(SupervisorState::new(test_config()));
+    let state = Arc::new(common::new_state(test_config()));
     let app = build_app_copying_into(state, copy_root_in(tmp.path()));
     let (status, body) = post_json(
         app,
@@ -356,7 +358,7 @@ async fn resolved_qontinui_profile_is_not_executed_in_place() {
 
     let mut config = test_config();
     config.project_dir = src_tauri;
-    let state = Arc::new(SupervisorState::new(config));
+    let state = Arc::new(common::new_state(config));
     let copy_root = copy_root_in(tmp.path());
     let app = build_app_copying_into(state, copy_root.clone());
     let (status, body) = post_json(
@@ -416,7 +418,7 @@ async fn the_pair_cli_that_runs_is_a_private_copy() {
     let stub = write_self_reporting_stub(&build_dir);
     let copy_root = copy_root_in(tmp.path());
 
-    let state = Arc::new(SupervisorState::new(test_config()));
+    let state = Arc::new(common::new_state(test_config()));
     let app = build_app_copying_into(state, copy_root.clone());
     let (status, body) = post_json(
         app,

@@ -31,6 +31,7 @@
 
 mod bind_scan;
 mod ephemeral_ranges;
+mod live_port_scan;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -473,7 +474,12 @@ mod tests {
         //   gap cannot be mistaken for the child: the child retries a busy bind,
         //   and the test counts it booted only on the child's own
         //   `Supervisor listening on` line for that port.
-        const EXCEPTIONS: [&str; 1] = ["tests/sigterm_graceful_unix.rs fn free_port"];
+        // * `tests/common/mod.rs` `refused_port`: the integration tests' own
+        //   `reserve_refused_port`. It keeps the socket, so the port stays taken.
+        const EXCEPTIONS: [&str; 2] = [
+            "tests/common/mod.rs fn refused_port",
+            "tests/sigterm_graceful_unix.rs fn free_port",
+        ];
         let mut unread = Vec::new();
         let mut outside = Vec::new();
         let mut excepted: BTreeMap<String, usize> = BTreeMap::new();
@@ -526,6 +532,50 @@ mod tests {
             own, expected,
             "the scan must find each of test_ports' own port-0 binds once; a scan that misses \
              one is not reading the tree"
+        );
+    }
+
+    /// Nothing in the crate names the live runner's port, 9876, or takes it from
+    /// something that gives it, without a reason on file (plan
+    /// `2027-01-02-supervisor-tests-never-reach-the-live-runner-port-successor`).
+    ///
+    /// A live runner on the box the suite runs on can be hosting other people's
+    /// sessions, and a test that names its port is one flipped default away from
+    /// sending it a drain. [`live_port_scan`] says what counts, and
+    /// [`live_port_scan::permitted`] holds the reasons. It proves it is reading
+    /// the tree: every permitted item must be found where its row says.
+    #[test]
+    fn nothing_names_the_live_runner_port_without_a_reason() {
+        let problems = live_port_scan::problems(
+            live_port_scan::scan_crate(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            live_port_scan::permitted::PERMITTED,
+        );
+        assert!(
+            problems.is_empty(),
+            "code names the live runner's port. A unit test takes its primary from \
+             RunnerConfig::test_primary(), or a port from test_ports; a test under tests/ takes \
+             its primary and its state from tests/common; production code that calls the primary \
+             uses SupervisorState::runner_api_port. If the number is only data, or the site has \
+             to reach the live port and its name says so, give it a row in \
+             src/test_ports/live_port_scan/permitted.rs:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// What a unit test builds without choosing a port names no live runner: the
+    /// primary, the config `from_args` seeds, and the state's own port.
+    #[test]
+    fn a_fresh_unit_test_config_and_state_are_off_the_live_port() {
+        let (config, _root) = crate::config::config_over_an_empty_runner_tree();
+        let live = crate::config::DEFAULT_RUNNER_API_PORT;
+        assert!(!config.runners.is_empty());
+        assert!(config.runners.iter().all(|r| r.port != live));
+        let port = crate::config::RunnerConfig::test_primary().port;
+        assert!(!crate::process::port::is_port_listening(port));
+        assert_eq!(port, crate::config::RunnerConfig::test_primary().port);
+        assert_ne!(
+            crate::state::SupervisorState::new(config).runner_api_port,
+            live
         );
     }
 }

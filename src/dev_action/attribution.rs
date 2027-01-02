@@ -1183,7 +1183,7 @@ mod tests {
             cli_args: vec![],
             expo_dir: None,
             expo_port: 8081,
-            runners: vec![RunnerConfig::default_primary()],
+            runners: vec![RunnerConfig::test_primary()],
             build_pool: BuildPoolConfig::fixed(1),
             no_prewarm: true,
             no_webview: true,
@@ -1250,7 +1250,7 @@ mod tests {
     /// each test records the spawns it needs with [`record_spawn`].
     fn test_primary() -> Arc<ManagedRunner> {
         Arc::new(ManagedRunner::new(
-            crate::config::RunnerConfig::default_primary(),
+            crate::config::RunnerConfig::test_primary(),
             false,
         ))
     }
@@ -1682,7 +1682,7 @@ mod tests {
                 name: id.to_string(),
                 port: 9877,
                 kind: qontinui_types::wire::runner_kind::RunnerKind::Temp { id: id.to_string() },
-                ..crate::config::RunnerConfig::default_primary()
+                ..crate::config::RunnerConfig::test_primary()
             },
             false,
         ));
@@ -3103,7 +3103,7 @@ mod tests {
         derived_status: crate::health_cache::RunnerStatus,
     ) -> crate::health_cache::CachedRunnerHealth {
         crate::health_cache::CachedRunnerHealth {
-            id: crate::config::RunnerConfig::default_primary().id,
+            id: crate::config::RunnerConfig::test_primary().id,
             name: "Primary".to_string(),
             port: 9876,
             kind: qontinui_types::wire::runner_kind::RunnerKind::Primary,

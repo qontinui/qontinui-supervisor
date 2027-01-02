@@ -208,7 +208,7 @@ mod tests {
         service: Option<u16>,
     ) -> RunnerConfig {
         use qontinui_types::wire::runner_kind::RunnerKind;
-        let mut c = RunnerConfig::default_primary();
+        let mut c = RunnerConfig::test_primary();
         c.id = "t".to_string();
         c.kind = RunnerKind::External;
         c.server_mode = true;

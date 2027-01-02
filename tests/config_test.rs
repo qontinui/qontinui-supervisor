@@ -1,3 +1,5 @@
+mod common;
+
 use qontinui_supervisor::config::*;
 
 #[test]
@@ -23,7 +25,7 @@ fn test_config_from_fields() {
         cli_args: vec!["supervisor".to_string()],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: qontinui_supervisor::config::BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,
@@ -57,7 +59,7 @@ fn test_config_runner_exe_path() {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: qontinui_supervisor::config::BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,
@@ -94,7 +96,7 @@ fn test_config_runner_npm_dir() {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: qontinui_supervisor::config::BuildPoolConfig::fixed(1),
         no_prewarm: false,
         no_webview: true,

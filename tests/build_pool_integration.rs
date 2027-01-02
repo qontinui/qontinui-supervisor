@@ -3,6 +3,8 @@
 //! Validates semaphore permits, slot claiming, history recording, and RAII
 //! guard behaviour WITHOUT running real cargo builds.
 
+mod common;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,8 +12,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use tokio::sync::Semaphore;
 
-use qontinui_supervisor::config::{BuildPoolConfig, RunnerConfig, SupervisorConfig};
-use qontinui_supervisor::state::{BuildInfo, SupervisorState};
+use qontinui_supervisor::config::{BuildPoolConfig, SupervisorConfig};
+use qontinui_supervisor::state::BuildInfo;
 
 fn pool_test_config(pool_size: usize) -> SupervisorConfig {
     SupervisorConfig {
@@ -26,7 +28,7 @@ fn pool_test_config(pool_size: usize) -> SupervisorConfig {
         cli_args: vec![],
         expo_dir: None,
         expo_port: 8081,
-        runners: vec![RunnerConfig::default_primary()],
+        runners: vec![common::test_primary()],
         build_pool: BuildPoolConfig::fixed(pool_size),
         no_prewarm: false,
         no_webview: true,
@@ -51,7 +53,7 @@ fn fake_build_info(tag: &str) -> BuildInfo {
 /// history, and release. After all complete the pool should be fully free.
 #[tokio::test]
 async fn test_concurrent_slot_acquisition() {
-    let state = Arc::new(SupervisorState::new(pool_test_config(3)));
+    let state = Arc::new(common::new_state(pool_test_config(3)));
 
     let mut handles = Vec::new();
     for i in 0..3 {
@@ -144,7 +146,7 @@ async fn test_concurrent_slot_acquisition() {
 /// should be available again.
 #[tokio::test]
 async fn test_no_wait_exhaustion() {
-    let state = Arc::new(SupervisorState::new(pool_test_config(3)));
+    let state = Arc::new(common::new_state(pool_test_config(3)));
 
     // Hold all 3 permits
     let p1 = state
@@ -190,7 +192,7 @@ async fn test_no_wait_exhaustion() {
 /// cleanup. After clearing, the slot should be idle again.
 #[tokio::test]
 async fn test_slot_busy_cleanup() {
-    let state = Arc::new(SupervisorState::new(pool_test_config(3)));
+    let state = Arc::new(common::new_state(pool_test_config(3)));
 
     let _permit = state
         .build_pool
