@@ -5,9 +5,8 @@
 #
 # BYTE-IDENTICAL COPIES, beside the helper under each repo's test convention:
 #   qontinui/qontinui-supervisor   .github/scripts/test-ci-cache-slot.sh
-#   qontinui/qontinui-runner       scripts/tests/test_ci_cache_slot.sh
 #   qontinui/qontinui-schemas      .github/scripts/ci-cache-slot-test.sh
-# The helper is found from the repo root, so the same file works in all three.
+# The helper is found from the repo root, so the same file works in both.
 #
 # Linux only, like the helper: it needs flock (util-linux) and GNU find. Where
 # flock is missing it SKIPS LOUDLY, and under CI (CI=true) a skip is a failure,
