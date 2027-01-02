@@ -21,7 +21,7 @@ use tempfile::TempDir;
 
 use qontinui_supervisor::config::{BuildPoolConfig, SupervisorConfig};
 use qontinui_supervisor::routes::lkg_coverage::lkg_coverage;
-use qontinui_supervisor::state::{LkgInfo, SharedState, SupervisorState};
+use qontinui_supervisor::state::{LkgInfo, SharedState};
 
 /// Build a minimal `SupervisorConfig` whose `project_dir` is `dir`. Mirrors
 /// the helpers in `tests/state_test.rs` and `tests/build_pool_integration.rs`,
