@@ -35,7 +35,51 @@ This repository follows the conventions documented in `CLAUDE.md` (project root)
 - No backwards-compatibility shims unless explicitly requested.
 - Rust: format with `cargo fmt`, lint with `cargo clippy -- -D warnings`, and test with `cargo test`, on the toolchain `rust-toolchain.toml` pins. The crate depends on `../qontinui-schemas` by path (`Cargo.toml`), so check out [qontinui-schemas](https://github.com/qontinui/qontinui-schemas) beside this repository, at the commit `.github/sibling-pins.conf` names, before building (`bash .github/scripts/schemas-pin.sh checkout ..` does that on bash 4.4 or later, and resets an existing `../qontinui-schemas` checkout, discarding its uncommitted changes and its untracked and ignored files).
 - Frontend (`frontend/`, Node 20 as CI uses): install with `npm ci`, then type-check with `npx tsc --noEmit`, lint with `npm run lint` (ESLint, `frontend/eslint.config.js`), check formatting with `npm run format:check` (Prettier, `frontend/.prettierrc`), and test with `npm test` (Vitest).
-- CI (`.github/workflows/ci.yml`, on every pull request) runs all of the above: the `Rust Check` job runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and `cargo build`, and the `Frontend Check` job runs the frontend commands plus `npm run build`. The same workflow also runs `CI script tests` and `Compose Parity (cross-repo fixture drift)`, and `.github/workflows/powershell-parse.yml` parses every `.ps1`/`.psm1` file. `pre-commit run --all-files` (`.pre-commit-config.yaml`) runs `cargo fmt -- --check`, `cargo clippy -- -D warnings` and the YAML, TOML, large-file and merge-conflict checks, but not the tests or the frontend checks.
+- Style values, pictures, videos and fonts of the frontend: see "Style values and media" below.
+- CI (`.github/workflows/ci.yml`, on every pull request) runs all of the above: the `Rust Check` job runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and `cargo build`, and the `Frontend Check` job runs the frontend commands plus `npm run build` and the two design-kit checks. The same workflow also runs `CI script tests` and `Compose Parity (cross-repo fixture drift)`, and `.github/workflows/powershell-parse.yml` parses every `.ps1`/`.psm1` file. `pre-commit run --all-files` (`.pre-commit-config.yaml`) runs `cargo fmt -- --check`, `cargo clippy -- -D warnings` and the YAML, TOML, large-file and merge-conflict checks, but not the tests or the frontend checks.
+
+### Style values and media
+
+`frontend/design/language.dtcg.json` holds the values that `frontend/src/index.css` uses. Components still hold some values of their own, such as the colours in `frontend/src/pages/VelocityImprovement.tsx`. `frontend/design/assets.json` declares every picture, video and font. design-kit writes `frontend/src/design/` and `frontend/design/compiled.json`; never edit those by hand.
+
+Run every command in `frontend/`. Install design-kit once:
+
+```bash
+npm ci --prefix design/kit
+```
+
+To change a style value, edit `design/language.dtcg.json`, then compile:
+
+```bash
+design/kit/node_modules/.bin/design-kit compile --root . --out src/design
+```
+
+To add a picture, a video or a font:
+
+1. Put the file in `public/media/<category>/`. The category is `brand`, `icons`, `images`, `video` or `fonts`.
+2. Add an entry to `files` in `design/assets.json`. Leave out `sha256` and `bytes`; step 3 fills them. CI refuses a new file whose `origin`, `licence` or `ai_generated` is not known. An example:
+
+   ```json
+   {
+     "path": "public/media/images/empty-queue.png",
+     "category": "images",
+     "title": "Empty queue",
+     "used_for": "Shown when no build is waiting.",
+     "alt": "An empty queue",
+     "origin": "created",
+     "licence": "own",
+     "ai_generated": false
+   }
+   ```
+
+3. Run these in this order:
+
+   ```bash
+   git add public/media
+   design/kit/node_modules/.bin/design-kit assets sync --root .
+   design/kit/node_modules/.bin/design-kit compile --root . --out src/design
+   design/kit/node_modules/.bin/design-kit assets check --root .
+   ```
 
 ## Submitting a change
 

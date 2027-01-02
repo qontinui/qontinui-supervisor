@@ -5,7 +5,7 @@
 *.pdb
 .env
 /dist
-/frontend/node_modules
+/frontend/**/node_modules
 .worktrees/
 /target-agent
 /target-substrate

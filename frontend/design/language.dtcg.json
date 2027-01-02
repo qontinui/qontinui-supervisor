@@ -1,0 +1,1144 @@
+{
+  "$extensions": {
+    "qontinui": {
+      "name": "qontinui-supervisor",
+      "main_colours": [
+        {
+          "path": "color.brand.primary",
+          "name": "Indigo",
+          "used_for": "The product's name, links, main buttons and the mark beside the open page."
+        }
+      ]
+    }
+  },
+  "color": {
+    "brand": {
+      "primary": {
+        "$type": "color",
+        "$value": "#6366f1",
+        "$description": "The stylesheet's --accent. The token package's brand.primary is #4A90D9.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "primary-hover": {
+        "$type": "color",
+        "$value": "#818cf8",
+        "$description": "The stylesheet's --accent-hover. The token package has no such value.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "primary-muted": {
+        "$type": "color",
+        "$value": "rgba(99, 102, 241, 0.15)",
+        "$description": "Ground of a workflow phase badge.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "primary-faint": {
+        "$type": "color",
+        "$value": "rgba(99, 102, 241, 0.12)",
+        "$description": "Ground of an information toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "primary-edge": {
+        "$type": "color",
+        "$value": "rgba(99, 102, 241, 0.3)",
+        "$description": "Border of an information toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "on-primary": {
+        "$type": "color",
+        "$value": "#ffffff",
+        "$description": "Text on a main button.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "surface": {
+      "canvas": {
+        "$type": "color",
+        "$value": "#0f1117",
+        "$description": "The stylesheet's --bg-primary: the page and the log. The token package's surface.canvas is #111115.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "raised": {
+        "$type": "color",
+        "$value": "#1a1d27",
+        "$description": "The stylesheet's --bg-secondary: the sidebar, cards and dialogs. The token package's surface.raised is #1E1E22.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "control": {
+        "$type": "color",
+        "$value": "#242837",
+        "$description": "The stylesheet's --bg-tertiary: buttons, fields and code blocks. The token package has no such value.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "hover": {
+        "$type": "color",
+        "$value": "#2a2e3f",
+        "$description": "The stylesheet's --bg-hover. The token package's surface.hover is #252529.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "scrim": {
+        "$type": "color",
+        "$value": "rgba(0, 0, 0, 0.5)",
+        "$description": "Covers the page behind a dialog.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "text": {
+      "primary": {
+        "$type": "color",
+        "$value": "#e4e4e7",
+        "$description": "The stylesheet's --text-primary. The token package's text.primary is #FFFFFF.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "secondary": {
+        "$type": "color",
+        "$value": "#a1a1aa",
+        "$description": "The stylesheet's --text-secondary. The token package's text.secondary is #B4B4B4.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "muted": {
+        "$type": "color",
+        "$value": "#71717a",
+        "$description": "The stylesheet's --text-muted. The token package's text.muted is #8A8A8A.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "border": {
+      "default": {
+        "$type": "color",
+        "$value": "#2d3148",
+        "$description": "The stylesheet's --border. The token package's border.default is #3A3A42.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "semantic": {
+      "success": {
+        "$type": "color",
+        "$value": "#22c55e",
+        "$description": "The stylesheet's --success. The token package's semantic.success is #4DB89D.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "success-muted": {
+        "$type": "color",
+        "$value": "rgba(34, 197, 94, 0.15)",
+        "$description": "Ground of a success badge.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "success-faint": {
+        "$type": "color",
+        "$value": "rgba(34, 197, 94, 0.12)",
+        "$description": "Ground of a success toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "success-edge": {
+        "$type": "color",
+        "$value": "rgba(34, 197, 94, 0.3)",
+        "$description": "Border of a success toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "warning": {
+        "$type": "color",
+        "$value": "#f59e0b",
+        "$description": "The stylesheet's --warning. The token package's semantic.warning is #E5A853.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "warning-muted": {
+        "$type": "color",
+        "$value": "rgba(245, 158, 11, 0.15)",
+        "$description": "Ground of a warning badge.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "error": {
+        "$type": "color",
+        "$value": "#ef4444",
+        "$description": "The stylesheet's --danger. The token package's semantic.error is #E5534B.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "error-muted": {
+        "$type": "color",
+        "$value": "rgba(239, 68, 68, 0.15)",
+        "$description": "Ground of an error badge.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "error-faint": {
+        "$type": "color",
+        "$value": "rgba(239, 68, 68, 0.12)",
+        "$description": "Ground of an error toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "error-edge": {
+        "$type": "color",
+        "$value": "rgba(239, 68, 68, 0.3)",
+        "$description": "Border of an error toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "info": {
+        "$type": "color",
+        "$value": "#60a5fa",
+        "$description": "Text of an information badge. The token package's semantic.info is #4A90D9.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "info-muted": {
+        "$type": "color",
+        "$value": "rgba(59, 130, 246, 0.15)",
+        "$description": "Ground of an information badge.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "neutral": {
+        "$type": "color",
+        "$value": "#94a3b8",
+        "$description": "Text of a badge that carries no verdict.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "neutral-muted": {
+        "$type": "color",
+        "$value": "rgba(148, 163, 184, 0.15)",
+        "$description": "Ground of a badge that carries no verdict.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "role": {
+      "surface": {
+        "$type": "color",
+        "$value": "{color.surface.canvas}",
+        "$description": "The page.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "surface-hover": {
+        "$type": "color",
+        "$value": "{color.surface.hover}",
+        "$description": "A table row or a page link under the pointer.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "text": {
+        "$type": "color",
+        "$value": "{color.text.primary}",
+        "$description": "Body text.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "muted": {
+        "$type": "color",
+        "$value": "{color.text.muted}",
+        "$description": "Notes and labels.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "accent": {
+        "$type": "color",
+        "$value": "{color.brand.primary}",
+        "$description": "Main buttons and the mark beside the open page.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "accent-hover": {
+        "$type": "color",
+        "$value": "{color.brand.primary-hover}",
+        "$description": "A main button under the pointer.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "accent-text": {
+        "$type": "color",
+        "$value": "{color.brand.on-primary}",
+        "$description": "Text on a main button.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "control": {
+        "$type": "color",
+        "$value": "{color.surface.control}",
+        "$description": "A button.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "control-hover": {
+        "$type": "color",
+        "$value": "{color.surface.hover}",
+        "$description": "A button under the pointer.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "control-text": {
+        "$type": "color",
+        "$value": "{color.text.primary}",
+        "$description": "Text on a button.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "border": {
+        "$type": "color",
+        "$value": "{color.border.default}",
+        "$description": "Cards, tables and controls.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "field": {
+        "$type": "color",
+        "$value": "{color.surface.control}",
+        "$description": "A filter or a select.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "field-text": {
+        "$type": "color",
+        "$value": "{color.text.primary}",
+        "$description": "Text in a filter or a select.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "link": {
+        "$type": "color",
+        "$value": "{color.brand.primary}",
+        "$description": "A link.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    }
+  },
+  "type": {
+    "family": {
+      "sans": {
+        "$type": "fontFamily",
+        "$value": "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+        "$description": "All text that is not code. The device's own typeface: the app ships no font file. The token package's sans stack begins with Inter.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "mono": {
+        "$type": "fontFamily",
+        "$value": "'SF Mono', 'Cascadia Code', 'Consolas', monospace",
+        "$description": "Code, figures, table cells and logs. The app ships no font file. The token package's mono stack begins with ui-monospace.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "scale": {
+      "fine": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.7,
+          "unit": "rem"
+        },
+        "$description": "Logs and workflow phase badges.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "label": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.75,
+          "unit": "rem"
+        },
+        "$description": "Labels under figures, badges, filters and selects.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "note": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.8,
+          "unit": "rem"
+        },
+        "$description": "Page descriptions, toasts and error details.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "cell": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.8125,
+          "unit": "rem"
+        },
+        "$description": "Table cells.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "text": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.875,
+          "unit": "rem"
+        },
+        "$description": "Card titles, tables, buttons and dialog text.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "close": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.9,
+          "unit": "rem"
+        },
+        "$description": "The close mark of a toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "md": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1,
+          "unit": "rem"
+        },
+        "$description": "A dialog's heading. The page's own text has this size from the browser.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "name": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.1,
+          "unit": "rem"
+        },
+        "$description": "The product's name in the sidebar.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "title": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.5,
+          "unit": "rem"
+        },
+        "$description": "A page's title.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "figure": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.75,
+          "unit": "rem"
+        },
+        "$description": "A large figure on a card.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "weight": {
+      "medium": {
+        "$type": "fontWeight",
+        "$value": 500,
+        "$description": "Badges. The token package has no such value.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "semibold": {
+        "$type": "fontWeight",
+        "$value": 600,
+        "$description": "Card titles, page titles, table headings and the product's name. The token package's fontWeights.semibold is the same.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "bold": {
+        "$type": "fontWeight",
+        "$value": 700,
+        "$description": "A large figure on a card. The token package's fontWeights.bold is the same.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "leading": {
+      "body": {
+        "$type": "number",
+        "$value": 1.5,
+        "$description": "Body text and logs. The token package has no such value.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "tracking": {
+      "wide": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.05,
+          "unit": "em"
+        },
+        "$description": "Card titles. The token package's letterSpacings.wide is 0.04em.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    }
+  },
+  "space": {
+    "scale": {
+      "hairline": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1,
+          "unit": "px"
+        },
+        "$description": "Above and below a log line.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "half": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.125,
+          "unit": "rem"
+        },
+        "$description": "Above and below the text of a badge.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "1": {
+        "$type": "dimension",
+        "$value": {
+          "value": 4,
+          "unit": "px"
+        },
+        "$description": "Beside a toast's close mark.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "2": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.5,
+          "unit": "rem"
+        },
+        "$description": "The gap between controls.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "3": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.75,
+          "unit": "rem"
+        },
+        "$description": "Table cells and headings.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "4": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1,
+          "unit": "rem"
+        },
+        "$description": "The gap between cards.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "5": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.25,
+          "unit": "rem"
+        },
+        "$description": "Inside a card.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "6": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.5,
+          "unit": "rem"
+        },
+        "$description": "Inside a dialog and between sections.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "8": {
+        "$type": "dimension",
+        "$value": {
+          "value": 2,
+          "unit": "rem"
+        },
+        "$description": "Beside the page's content.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "inset": {
+      "field-y": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.2,
+          "unit": "rem"
+        },
+        "$description": "Above and below the text of a filter or a select.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "select-x": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.4,
+          "unit": "rem"
+        },
+        "$description": "Beside the text of a provider select.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "toast-y": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.6,
+          "unit": "rem"
+        },
+        "$description": "Above and below the text of a toast.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "radius": {
+      "sm": {
+        "$type": "dimension",
+        "$value": {
+          "value": 4,
+          "unit": "px"
+        },
+        "$description": "Filters and selects.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "md": {
+        "$type": "dimension",
+        "$value": {
+          "value": 6,
+          "unit": "px"
+        },
+        "$description": "Buttons, toasts, logs and code blocks.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "lg": {
+        "$type": "dimension",
+        "$value": {
+          "value": 8,
+          "unit": "px"
+        },
+        "$description": "Cards, charts and dialogs.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "pill": {
+        "$type": "dimension",
+        "$value": {
+          "value": 9999,
+          "unit": "px"
+        },
+        "$description": "Badges.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "border": {
+      "width": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1,
+          "unit": "px"
+        },
+        "$description": "Every border.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "mark": {
+        "$type": "dimension",
+        "$value": {
+          "value": 3,
+          "unit": "px"
+        },
+        "$description": "The mark beside the open page in the sidebar.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    }
+  },
+  "layout": {
+    "breakpoint": {
+      "md": {
+        "$type": "dimension",
+        "$extensions": {
+          "qontinui": {
+            "source": "undeclared",
+            "reason": "The app has one layout for every width; its stylesheet has no media query."
+          }
+        }
+      }
+    },
+    "shell": {
+      "bar": {
+        "$type": "dimension",
+        "$extensions": {
+          "qontinui": {
+            "source": "undeclared",
+            "reason": "The app has no top bar."
+          }
+        }
+      },
+      "sidebar": {
+        "$type": "dimension",
+        "$value": {
+          "value": 220,
+          "unit": "px"
+        },
+        "$description": "The sidebar's width.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "size": {
+      "card-min": {
+        "$type": "dimension",
+        "$value": {
+          "value": 300,
+          "unit": "px"
+        },
+        "$description": "A card's least width in the grid.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "toast-min": {
+        "$type": "dimension",
+        "$value": {
+          "value": 260,
+          "unit": "px"
+        },
+        "$description": "A toast's least width.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "toast-max": {
+        "$type": "dimension",
+        "$value": {
+          "value": 400,
+          "unit": "px"
+        },
+        "$description": "A toast's greatest width.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "dialog-min": {
+        "$type": "dimension",
+        "$value": {
+          "value": 320,
+          "unit": "px"
+        },
+        "$description": "A dialog's least width.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "dialog-max": {
+        "$type": "dimension",
+        "$value": {
+          "value": 400,
+          "unit": "px"
+        },
+        "$description": "A dialog's greatest width.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "log-max": {
+        "$type": "dimension",
+        "$value": {
+          "value": 300,
+          "unit": "px"
+        },
+        "$description": "The log's greatest height.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "layer": {
+      "dialog": {
+        "$type": "number",
+        "$value": 9998,
+        "$description": "A dialog and its scrim.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "toast": {
+        "$type": "number",
+        "$value": 9999,
+        "$description": "Toasts, above a dialog.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    }
+  },
+  "budgets": {
+    "shell": {
+      "max_pinned_share": {
+        "$type": "number",
+        "$extensions": {
+          "qontinui": {
+            "source": "undeclared",
+            "reason": "The app pins nothing to the top of the window."
+          }
+        }
+      }
+    }
+  },
+  "motion": {
+    "duration": {
+      "fast": {
+        "$type": "duration",
+        "$value": {
+          "value": 150,
+          "unit": "ms"
+        },
+        "$description": "A button or a page link changes its colour under the pointer. The token package's durations.fast is the same.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "toast-in": {
+        "$type": "duration",
+        "$value": {
+          "value": 250,
+          "unit": "ms"
+        },
+        "$description": "A toast slides in.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "toast-out": {
+        "$type": "duration",
+        "$value": {
+          "value": 200,
+          "unit": "ms"
+        },
+        "$description": "A toast slides out.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    },
+    "easing": {
+      "enter": {
+        "$type": "cubicBezier",
+        "$value": [
+          0,
+          0,
+          0.58,
+          1
+        ],
+        "$description": "A toast slides in: CSS ease-out. The token package's easings.enter is another curve.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      },
+      "exit": {
+        "$type": "cubicBezier",
+        "$value": [
+          0.42,
+          0,
+          1,
+          1
+        ],
+        "$description": "A toast slides out: CSS ease-in. The token package's easings.exit is another curve.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-supervisor@79139bc48f3b5cf2a5bc780d86cb70531a61fdd3)"
+          }
+        }
+      }
+    }
+  }
+}

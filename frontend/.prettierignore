@@ -1,0 +1,2 @@
+# design-kit writes these files; compile --check compares them byte for byte.
+/src/design/

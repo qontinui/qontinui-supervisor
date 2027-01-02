@@ -1653,6 +1653,8 @@ The supervisor serves a React SPA dashboard at `GET /`. Open `http://127.0.0.1:9
 
 **Implementation:** React + TypeScript SPA in `frontend/` directory, built with Vite, and served through `rust-embed`. A release build embeds `dist/` in the binary; a debug build (which is how the supervisor is deployed) embeds nothing and reads the build tree's `dist/` from disk at run time. Falls back to legacy `static/dashboard.html` if the SPA dist is missing.
 
+**Style values:** `frontend/src/index.css` reads its values from `frontend/src/design/tokens.css`, which design-kit compiles from `frontend/design/language.dtcg.json`. Components still hold some values of their own. Of the compiled files only `tokens.css` reaches `dist/`. Each media file is declared in `frontend/design/assets.json`. How to change either is in `CONTRIBUTING.md` under "Style values and media".
+
 **A tree with no `dist/` still builds.** When `dist/index.html` is missing, `build.rs` installs the frontend's dependencies and runs `npm run build`. A missing or failing npm is a build warning, not an error: `Assets` is `#[allow_missing = true]`, so the crate compiles and `/` serves the legacy dashboard. While `dist/` is missing, every cargo build re-runs `build.rs`, retries npm and recompiles the crate; `cd frontend && npm ci && npm run build` ends that. How npm is launched and installed is documented in `build.rs`, and the CI step *The crate compiles when npm fails and there is no dist/* holds the fallback.
 
 **Data flow:**
