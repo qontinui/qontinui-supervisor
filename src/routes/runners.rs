@@ -776,6 +776,9 @@ pub async fn list_runners(
             // why `liveness` reads `unknown` rather than `stopped` there, and
             // why a Start would be refused (`RunnerAlreadyRunning`).
             "spawn_up": cached.spawn_up,
+            // The cargo profile the runner's own `/health` reports, as on
+            // `GET /health`'s rows. `null` is UNKNOWN, never `debug`.
+            "build_profile": snapshot.and_then(|c| c.build_profile.clone()),
             "pid": runner.pid,
             "started_at": runner.started_at.map(|t| t.to_rfc3339()),
             "api_responding": cached.runner_responding,
@@ -7696,19 +7699,13 @@ pub async fn list_builds(
                 "profile": info.profile,
             })
         });
-    // Phase A: origin/main drift for the LKG sha — turns the silent stale-build
+    // Phase A: origin/main drift for the primary's LKG sha — turns the silent stale-build
     // (the 2026-06-07 incident) into a surfaced signal. Computed only when the
     // LKG records a sha; `null` when up-to-date, unknown, or not computable
     // (no remote / not a repo). The git repo root is `project_dir.parent()`
     // (project_dir is `qontinui-runner/src-tauri`). Best-effort: a probe
     // failure reads as not-computable and yields `null`.
-    let lkg_sha: Option<String> = state
-        .build_pool
-        .last_known_good
-        .read()
-        .await
-        .as_ref()
-        .and_then(|info| info.sha.clone());
+    let lkg_sha: Option<String> = state.build_pool.primary_lkg_sha().await;
     // Served from the timer-refreshed cache — this handler does NOT run git.
     // Computing drift runs `git fetch origin`, and doing that per request made
     // this route take 4.07s–27.12s (measured 2026-08-10, 12 samples) while
